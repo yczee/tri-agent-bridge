@@ -22,6 +22,7 @@ if __name__ == "__main__":
 
 from bridge import wire_reserve
 from bridge.event_spool import dsh_first_route, dsh_preview, dsh_trace_lock, dsh_mode, DshTargetError, dsh_set_target
+from bridge.event_spool import settle_dsh_reservation
 from bridge.event_spool import (
     ALLOWED_CONTENT_KINDS,
     DEFAULT_TTL,
@@ -36,6 +37,7 @@ from bridge.event_spool import (
     format_wire,
     is_processed,
     lock_message,
+    route_index,
     lookup_reply_route,
     mark_processed,
     new_message_id,
@@ -47,8 +49,9 @@ from bridge.event_spool import (
     validate_loop_guards,
     write_spool_event,
 )
-from bridge.wire_reserve import file_lock, ReserveError, atomic_write_json, state_dir
+from bridge.wire_reserve import ReserveError, state_dir
 
+from bridge.event_spool import bound_dsh_answer, delivery_index, published_dsh_url, save_delivery, select_delivery, store_payload
 from bridge import dsh_client
 
 
@@ -57,22 +60,7 @@ def wrapper_state_file() -> Path:
 
 
 def load_wrapper_state() -> dict[str, Any]:
-    p = wrapper_state_file()
-    if p.is_file():
-        try:
-            data = json.loads(p.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                return data
-        except (OSError, json.JSONDecodeError):
-            pass
-    return {}
-
-
-def save_wrapper_state(changes: dict[str, Any]) -> None:
-    with file_lock(wrapper_state_file().with_suffix(".lock")):
-        data = load_wrapper_state()
-        data.update(changes)
-        atomic_write_json(wrapper_state_file(), data)
+    return delivery_index(wrapper_state_file())
 
 
 def emit(obj: dict[str, Any], as_json: bool) -> None:
@@ -237,6 +225,8 @@ def send_with_resources(args, resources) -> int:
             allow_loop=args.allow_loop,
         )
         lock_message(resources, receiver, message_id)
+        route_index()
+        load_wrapper_state()
         prev = is_processed(receiver, message_id)
         if prev is not None:
             raise GuardRejectionError(f"重复消息拦截：message_id={message_id} 已于 {prev.get('processed_at')} 处理")
@@ -318,10 +308,7 @@ def send_with_resources(args, resources) -> int:
     wire_id = reservation["wire_id"]
     wire_text = format_wire(sender, receiver, wire_id, text, trace_id=trace_id, reply_addr=sender_reply_addr)
 
-    payload_dir = state_dir() / "payloads"
-    payload_dir.mkdir(parents=True, exist_ok=True)
-    tmp_prompt = payload_dir / f"wrap_{sha256_text(message_id)}_{wire_id}.md"
-    tmp_prompt.write_text(wire_text, encoding="utf-8")
+    tmp_prompt, _ = store_payload(wire_text)
 
     effective_session_id = args.session_id or (target_route["target_id"] if target_route else None)
     effective_url = args.url
@@ -342,6 +329,7 @@ def send_with_resources(args, resources) -> int:
             emit({"status":"unresolved","error":str(exc)},True)
             return 4
 
+    effective_url = effective_url or published_dsh_url()
     cmd = ["--text-file", str(tmp_prompt), "--msg-id", wire_id, "--json"]
     if effective_session_id and effective_session_id != "auto":
         cmd.append("--pinned")
@@ -426,7 +414,6 @@ def send_with_resources(args, resources) -> int:
             overwrite=bool(args.session_id or args.target_addr),
         )
 
-    st = {}
     rec = {
         "message_id": message_id,
         "wire_id": wire_id,
@@ -448,11 +435,10 @@ def send_with_resources(args, resources) -> int:
         "body_path": body_path or str(tmp_prompt),
         "body_sha256": body_sha,
         "url": effective_url,
+        "cursor": resp.get("cursor", resp.get("cursorBefore")),
         "sent_at": now_iso(),
     }
-    st[wire_id] = rec
-    st[message_id] = rec
-    save_wrapper_state(st)
+    save_delivery(wrapper_state_file(),rec)
 
     ev, _ = write_spool_event(
         message_id=message_id, wire_id=wire_id, sender=sender, receiver=receiver,
@@ -497,46 +483,25 @@ def send_with_resources(args, resources) -> int:
 def cmd_answer(args) -> int:
     args.token = args.token or config.dsh_token()
     st = load_wrapper_state()
-    key = (args.message_id or args.msg_id or "").strip()
-    rec = st.get(key.lower()) or st.get(key)
-    request_id = args.request_id or (rec.get("request_id") if rec else None)
-    if not request_id:
-        emit({"status": "error", "error": f"找不到 {key} 对应的 request_id"}, True)
-        return 4
-
-    cmd = ["--answer", request_id, "--json"]
-    if args.poll:
-        cmd.append("--poll")
-    if args.wait is not None:
-        cmd.extend(["--wait", str(args.wait)])
-    if args.url or (rec and rec.get("url")):
-        cmd.extend(["--url", args.url or rec["url"]])
-    if args.token:
-        cmd.extend(["--token", args.token])
-
-    code, resp, stdout, stderr = call_client(cmd, timeout=max(30, (args.wait or 0) + 30))
-    if not isinstance(resp, dict):
-        emit({"status": "failed", "error": stderr or stdout or f"dsh_client --answer 退出码 {code}"}, True)
-        return 1
-
+    rec = select_delivery(st, message_id=args.message_id, wire_id=args.msg_id, request_id=args.request_id)
+    request_id = rec["request_id"]
+    if args.url and args.url != rec.get("url"):
+        raise LookupError("Requested endpoint differs from the original delivery")
+    resp = bound_dsh_answer(rec, args.token, args.wait if args.poll else 0)
+    code = {"answered":0,"no-assistant-text":0,"pending":3}.get(resp.get("status"),1)
     raw_status = resp.get("status") or "unknown"
     req_echo = resp.get("request_echo_seen") if "request_echo_seen" in resp else None
     msg_echo = resp.get("msg_id_echoed") if "msg_id_echoed" in resp else None
     answer = resp.get("answer")
 
-    wire_id = (rec.get("wire_id") if rec else None) or resp.get("msg_id")
-    message_id = (rec.get("message_id") if rec else None) or f"mid-unknown-{request_id}"
+    wire_id = rec["wire_id"]
+    message_id = rec["message_id"]
 
+    settle_dsh_reservation(rec,resp)
     if raw_status in {"answered", "no-assistant-text"}:
-        if wire_id:
-            wire_reserve.update(wire_id, message_id=rec["message_id"] if rec else None, status="answered", request_id=request_id)
-        if rec:
-            mark_processed("dsh", rec["message_id"], {"wire_id": wire_id, "request_id": request_id})
+        mark_processed("dsh",message_id,{"wire_id":wire_id,"request_id":request_id})
         spool_status = "answered"
     elif raw_status == "pending":
-        if wire_id:
-            new_st = "landed" if req_echo is True else "pending"
-            wire_reserve.update(wire_id, message_id=rec["message_id"] if rec else None, status=new_st, request_id=request_id)
         spool_status = "landed" if req_echo is True else "accepted"
     else:
         spool_status = "failed"
@@ -636,11 +601,15 @@ def main() -> int:
     c.add_argument("--explain", action="store_true")
     s.add_argument("--explain", action="store_true")
     args = ap.parse_args()
-    if args.cmd == "check":
-        return cmd_check(args)
-    if args.cmd == "send":
-        return cmd_send(args)
-    return cmd_answer(args)
+    try:
+        if args.cmd == "check":
+            return cmd_check(args)
+        if args.cmd == "send":
+            return cmd_send(args)
+        return cmd_answer(args)
+    except (LookupError, ReserveError) as exc:
+        emit({"status":"unresolved", "error":str(exc)}, True)
+        return 4
 
 
 if __name__ == "__main__":

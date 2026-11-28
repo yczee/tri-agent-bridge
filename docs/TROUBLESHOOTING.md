@@ -1,4 +1,4 @@
-# 故障排查与避坑手册（Troubleshooting）
+# DSH、Antigravity、Codex Desktop三代理桥 · 故障排查与避坑手册（Troubleshooting）
 
 遇到问题优先双击根目录 **`manage.cmd` → `[1]` 三端一键体检**，或在终端执行：
 
@@ -10,17 +10,18 @@ python -B bridge/cli_manage.py doctor --json
 
 ---
 
-## 1. 统一退出码排障速查
+## 1. 统一退出码排障速查（按入口与阶段）
 
-| 退出码 | 状态/原因 | 常见根因 | 解决方法 |
+| 退出码 | 状态/阶段 | 常见根因 | 解决方法 |
 | --- | --- | --- | --- |
-| `1` | `failed` | 下游进程未启动、端口不可达、`agentapi` / `codex.exe` / DSH HTTP 报错 | 确认目标客户端正在运行，执行对应 `check` 命令查看具体 `error` 字段 |
-| `2` | `accepted`（未确认落地），或参数错误（显示 usage） | 目标会话正忙于长耗时推理，超过确认等待窗 | 用 `answer --msg-id <4hex> --wait 60` 继续查询，勿盲目重发 |
-| `3` | `landed`（暂无回复） | 消息已送入目标窗口，对方尚未生成回答 | 稍后再次调用 `answer --wait` 轮询 |
-| `4` | `unresolved` / 路由失败 | 自动追窗无合适候选、两窗平局、`--reply-to` 找不到记录、钉选会话已归档 | 在原命令后加 `--explain` 看决策链；必要时手动钉选（`target --set` / `codex-target --set` / `dsh-target --set`）或在目标窗口发一条消息 |
-| `5` | `muted` 或 `policy_unreadable` | 成员被静音，或 `routing_policy.json` 缺失、不可读、格式错误 | 缺少策略时先运行 `scripts/install.ps1`。核对已配置的状态目录及 `inbound`、`outbound` 静音值 |
-| `6` | `wire_reserve_not_integrated` / 冲突 | 保留器被禁用、锁文件无写权限、或手动指定了正被占用的 `wire_id` | 运行 `python -B bridge/wire_reserve.py status --json` 检查活跃占位与目录写权限 |
-| `7` | `rejected`（防环/去重） | `ttl<=0`、`attempt>3`、`sender==receiver`、`visited` 成环、重复 `message_id` | 属于防死循环保护；如确需开启新会话轮次请生成新消息而非复用旧 `message_id` |
+| `0` | 成功 | DSH 异步 `send` 已受理；桌面端 `send` 已落地；`answer` 已取答；`check` 正常 | 正常继续 |
+| `1` | `failed` | 下游进程未启动、端口不可达、`agentapi` / `codex.exe` / DSH 报错、Windows venv 触发 Codex `0xC0000142`、或本地索引文件损坏拒写 | 执行各发送入口的 `check --explain` 看 `error`；若索引文件损坏请先备份再人工修复（程序不会自动清空原件） |
+| `2` | 桌面 `send` 待证，或参数错误 | 桌面端已受理但确认窗超时，或命令行参数非法（显示 usage） | 带原 `--message-id` 重试对账（仅核实原任务，绝不重复入队），或用 `answer` 查询 |
+| `3` | `landed`（暂无回复） | `answer` 阶段消息已送入目标窗口，对方尚未生成回答 | 稍后再次调用 `answer --wait` 轮询 |
+| `4` | `unresolved` / 归属或路由失败 | 自动追窗无合适候选、目标主会话资格不足、短号歧义、DSH `bridge.url` 端点已变化无法核验归属、或 `--reply-to` 缺绑定 | 分别运行 `send_from_antigravity.py check --explain`、`send_to_antigravity.py check --explain`（或 `target --show --explain`）、`send_to_dsh.py check --explain`（不要给所有子命令盲加 `--explain`）；旧记录/旧 DSH 插件缺归属时先核查原会话，勿盲目重发 |
+| `5` | `muted` 或 `policy_unreadable` | 成员被静音，或 `routing_policy.json` 缺失、不可读、格式错误 | 缺少策略时先运行 `setup.cmd` / `scripts/install.ps1`；查看/修改静音请用 `python -B bridge/cli_manage.py policy` 或 `manage.cmd` |
+| `6` | `wire_reserve_not_integrated` / 冲突 | 保留器被禁用、索引损坏、锁无写权限、或短号冲突 | 运行 `python -B bridge/wire_reserve.py status --json` 检查活跃占位与目录写权限 |
+| `7` | `rejected`（防环/去重） | `ttl<=0`、`attempt>3`、`sender==receiver`、`visited` 成环、重复已处理 `message_id` | 属于防死循环保护；确需开启新轮次请生成新消息而非复用旧 `message_id` |
 
 ---
 
@@ -65,7 +66,7 @@ python -B bridge/cli_manage.py doctor --json
 
 ### Antigravity
 
-1. **右侧栏看不到“三方会话面板”**
+1. **右侧栏看不到“三代理桥”只读面板**
    - 检查 `%USERPROFILE%\.gemini\config\plugins\tri-chat-panel\plugin.json` 与 `sidecars\board\sidecar.json` 是否存在；
    - 核对 `sidecar.json` 里的 `args` 中的 `sidecar\main.mjs` 和 `--config` 后的配置路径是否仍存在，且 `node --version` 可在 PATH 中直接执行；
    - 在 Antigravity 的 Customizations 页面开关一次 `tri-chat-panel`，并查看平台日志 `%USERPROFILE%\.gemini\antigravity\sidecar_data\tri-chat-panel\board\logs\sidecar.log`。

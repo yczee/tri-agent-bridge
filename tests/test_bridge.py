@@ -117,6 +117,84 @@ class BridgeTests(unittest.TestCase):
         self.cli("send_to_dsh","send","--text","reply","--reply-to","missing",expect=4)
         self.assertFalse((self.state/"events.jsonl").exists())
 
+    def test_long_payloads_survive_wire_reuse(self):
+        from bridge import send_to_antigravity as agy, send_from_antigravity as outgoing
+        import hashlib
+        for prepare in (lambda body:agy.prepare_body("codex",body,"abcd","work"),
+                        lambda body:outgoing.prepare_wire("antigravity","codex",body,"abcd","work",10)):
+            first="first "*1300
+            second="second "*1300
+            _, a = prepare(first)
+            _, b = prepare(second)
+            self.assertNotEqual(a["payload_path"],b["payload_path"])
+            for body,meta in ((first,a),(second,b)):
+                data=Path(meta["payload_path"]).read_bytes()
+                self.assertEqual(data,(body.strip()+"\n").encode("utf8"))
+                self.assertEqual(hashlib.sha256(data).hexdigest().upper(),meta["payload_sha256"])
+
+    def test_corrupt_indexes_preserved_before_transport(self):
+        from bridge import send_to_dsh as wrapper, send_from_antigravity as outgoing
+        self.policy()
+        for path, cli in ((wrapper.wrapper_state_file(),"send_to_dsh"),(outgoing.outbound_state_file(),"send_from_antigravity")):
+            for bad in (b"[]",b"{",b'{"some-id":null}'):
+                path.write_bytes(bad)
+                args=["--to","dsh"] if cli=="send_from_antigravity" else []
+                self.cli(cli,"send",*args,"--text","sample","--json",expect=4)
+                self.assertEqual(path.read_bytes(),bad)
+        p=spool.processed_ids_file()
+        p.write_text(json.dumps({"by_receiver":{"codex":{"sample":None}}}))
+        before=p.read_bytes()
+        with self.assertRaises(spool.GuardRejectionError): spool.is_processed("dsh","other")
+        with self.assertRaises(spool.GuardRejectionError): spool.mark_processed("codex","sample")
+        self.assertEqual(p.read_bytes(),before)
+
+        routes = spool.reply_routes_file()
+        bad = b'{"by_wire":{"abcd":{"ambiguous":true,"candidates":[3]}}}'
+        routes.write_bytes(bad)
+        with self.assertRaisesRegex(LookupError, "Restore"):
+            spool.route_index()
+        self.assertEqual(routes.read_bytes(), bad)
+
+    def test_reserved_number_requires_its_owner(self):
+        reserve.reserve("original",channel="mock",entry="unit",requested_wire_id="abcd")
+        for mid in (None,"unrelated"):
+            with self.assertRaises(reserve.ReservationConflictError):
+                reserve.update("abcd",message_id=mid,status="answered")
+        self.assertEqual(reserve.verify_active("abcd")["message_id"],"original")
+
+    def test_retired_dsh_endpoint_is_never_contacted(self):
+        from bridge import send_to_dsh as wrapper, send_from_antigravity as outgoing
+        from argparse import Namespace
+        old="http://127.0.0.1:41234/team/call"
+        (self.temp/"bridge.url").write_text("http://127.0.0.1:41235/team/call")
+        rec={"message_id":"original","wire_id":"abcd","target":"dsh","sender":"codex","session_id":"fixture",
+             "request_id":"local-request","url":old,"cursor":5}
+        spool.save_delivery(wrapper.wrapper_state_file(),rec)
+        args=Namespace(token="",message_id="original",msg_id=None,request_id=None,url=None,poll=False,wait=0)
+        with patch.object(config,"open_local",side_effect=AssertionError("transport called")) as transport:
+            with self.assertRaises(LookupError): wrapper.cmd_answer(args)
+            with self.assertRaises(LookupError): outgoing.answer_dsh(rec,0,"",None,True)
+            from bridge import dsh_client
+            self.assertEqual(dsh_client.main(["--answer","local-request","--token","sample"]),4)
+            transport.assert_not_called()
+        self.cli("send_to_dsh","answer","--message-id","original","--json",expect=4)
+        spool.save_delivery(outgoing.outbound_state_file(),rec)
+        self.cli("send_from_antigravity","answer","--message-id","original","--json",expect=4)
+        with self.assertRaisesRegex(LookupError,"unique"):
+            spool.select_delivery({"a":rec,"b":{**rec,"message_id":"other"}},wire_id="abcd")
+        self.assertEqual(spool.select_delivery({"a":rec},request_id="local-request"),rec)
+
+    def test_relative_settings_use_selected_configuration_directory(self):
+        conf=self.temp/"cfg"/"team.json"
+        conf.parent.mkdir()
+        conf.write_text(json.dumps({"state_dir":"state","dsh_bridge_dir":"dsh"}))
+        env={k:v for k,v in os.environ.items() if k not in ("TRI_BRIDGE_STATE_DIR","TRI_BRIDGE_DSH_DIR")}
+        env["PYTHONPATH"]=str(ROOT)
+        for cwd in (self.temp,conf.parent):
+            run=subprocess.run([sys.executable,"-B","-m","bridge.wire_reserve","--config",str(conf),"status","--json"],
+                               env=env,cwd=cwd,capture_output=True,check=True)
+            self.assertEqual(Path(json.loads(run.stdout)["reserve_file"]).parent,conf.parent/"state")
+
     def test_scoped_reply_conflict(self):
         for i in (1,2):
             spool.record_reply_route(wire_id="1234",message_id="m"+str(i),sender="dsh",receiver="codex",

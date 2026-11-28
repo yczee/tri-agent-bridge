@@ -16,6 +16,8 @@ from typing import Any
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from bridge import config
+if __name__ == "__main__":
+    sys.argv[1:] = config.apply_cli_options(sys.argv[1:])
 
 DEFAULT_UNLANDED_TIMEOUT_SECONDS = 600
 LOCK_TIMEOUT_SECONDS = 15.0
@@ -112,8 +114,16 @@ def _load_unlocked(path: Path) -> dict[str, Any]:
     data.setdefault("version", 1)
     if not isinstance(data.get("active"), dict):
         raise ReserveError("Malformed active reservations")
+    data.setdefault("history", [])
     if not isinstance(data.get("history"), list):
-        data["history"] = []
+        raise ReserveError("Malformed reservation history. Restore the index.")
+    for wid, rec in data["active"].items():
+        if (not HEX4_RE.fullmatch(wid) or not isinstance(rec,dict)
+                or rec.get("status","reserved") not in ACTIVE_STATUSES
+                or type(rec.get("expires_at_epoch",0)) not in (int,float)):
+            raise ReserveError(f"Invalid reservation in {path}. Restore the index.")
+    if any(not isinstance(rec,dict) for rec in data["history"]):
+        raise ReserveError(f"Invalid reservation history in {path}. Restore the index.")
     return data
 
 
@@ -165,6 +175,8 @@ def reserve(
         # 同一 message_id 重试时允许复用既有 wire_id
         for existing_wid, existing_rec in active.items():
             if existing_rec.get("message_id") == message_id:
+                if (existing_rec.get("channel"),existing_rec.get("entry")) != (channel,entry):
+                    raise ReservationConflictError("The message ID is already bound to a different transport")
                 if requested_wire_id and requested_wire_id != existing_wid:
                     raise ReservationConflictError(
                         f"message_id={message_id} 已持有活动 wire_id={existing_wid}，不能改为 {requested_wire_id}"
@@ -222,6 +234,8 @@ def update(
     wid = wire_id.strip().lower()
     if not HEX4_RE.match(wid):
         raise ReserveError(f"wire_id 格式不对：{wire_id}")
+    if not message_id:
+        raise ReservationConflictError("A full message_id is required to change a reservation")
     if status and status not in ACTIVE_STATUSES and status not in TERMINAL_STATUSES:
         raise ReserveError(f"不支持的保留状态：{status}")
 
@@ -313,7 +327,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     u = sub.add_parser("update")
     u.add_argument("--wire-id", required=True)
-    u.add_argument("--message-id")
+    u.add_argument("--message-id", required=True)
     u.add_argument("--status", choices=sorted(ACTIVE_STATUSES | TERMINAL_STATUSES))
     u.add_argument("--request-id")
     u.add_argument("--reason")
@@ -321,7 +335,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     rel = sub.add_parser("release")
     rel.add_argument("--wire-id", required=True)
-    rel.add_argument("--message-id")
+    rel.add_argument("--message-id", required=True)
     rel.add_argument("--reason", default="released")
     rel.add_argument("--json", action="store_true")
 

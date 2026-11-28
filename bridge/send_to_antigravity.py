@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import argparse
 from contextlib import ExitStack
-import hashlib
 import json
 import os
 import re
@@ -23,6 +22,7 @@ if __name__ == "__main__":
 
 from bridge import antigravity_target
 from bridge import wire_reserve
+from bridge.event_spool import binding_marker, delivery_index, save_delivery, select_delivery, store_payload
 from bridge.event_spool import (
     ALLOWED_CONTENT_KINDS,
     DEFAULT_TTL,
@@ -38,6 +38,7 @@ from bridge.event_spool import (
     format_wire,
     is_processed,
     lock_message,
+    route_index,
     lookup_reply_route,
     mark_processed,
     new_message_id,
@@ -64,10 +65,6 @@ def target_file() -> Path:
 
 def audit_file() -> Path:
     return state_dir() / "bridge.log.jsonl"
-
-
-def payload_dir() -> Path:
-    return state_dir() / "payloads"
 
 
 def app_dir() -> Path:
@@ -240,31 +237,6 @@ def read_target(explicit: str | None) -> str:
     return cid
 
 
-def lookup_conversation_for_wire(wire_id: str) -> str | None:
-    needle = wire_id.lower()
-    af = audit_file()
-    if not af.is_file():
-        return None
-    try:
-        lines = af.read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
-        return None
-    for line in reversed(lines):
-        if needle not in line.lower():
-            continue
-        try:
-            rec = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(rec, dict) or rec.get("op") != "send":
-            continue
-        rec_wid = str(rec.get("msg_id") or rec.get("wire_id") or "").lower()
-        cid = str(rec.get("conversation_id") or "")
-        if rec_wid == needle and UUID_RE.match(cid):
-            return cid
-    return None
-
-
 def iter_records(path: Path):
     if not path.is_file():
         return
@@ -278,17 +250,22 @@ def iter_records(path: Path):
                 yield rec
 
 
-def find_landing(conversation_id: str, wire_id: str, min_step: int = -1) -> dict[str, Any] | None:
-    needle = f"msg-{wire_id}"
-    hit = None
+def find_landing(conversation_id, wire_id, min_step, marker, wire_prefix):
+    match = None
     for rec in iter_records(transcript_full(conversation_id)):
         step = rec.get("step_index")
-        if isinstance(step, int) and step <= min_step:
+        if type(step) is not int or step <= min_step or rec.get("type") != "SYSTEM_MESSAGE":
             continue
-        if rec.get("type") == "SYSTEM_MESSAGE" and needle in str(rec.get("content", "")) \
-                and "[Message]" in str(rec.get("content", "")):
-            hit = rec
-    return hit
+        _, delimiter, body = str(rec.get("content", "")).partition("[Message]")
+        if not delimiter or marker not in body:
+            continue
+        header = re.search(r"\[[^\[\]\r\n]+→[^\[\]\r\n]+\]\s+\[msg-[0-9a-f]{4}\]", body)
+        if not header or header.group() != f"{wire_prefix} [msg-{wire_id}]":
+            continue
+        if match and match["step_index"] != step:
+            raise LookupError("Multiple Antigravity arrivals match the same delivery.")
+        match = rec
+    return match
 
 
 def max_step_index(conversation_id: str) -> int:
@@ -300,21 +277,71 @@ def max_step_index(conversation_id: str) -> int:
     return last
 
 
-def find_answer(conversation_id: str, wire_id: str) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-    needle = f"msg-{wire_id}"
-    me = self_name()
-    landed = None
-    answer = None
-    for rec in iter_records(transcript_full(conversation_id)):
-        content = str(rec.get("content", ""))
-        if landed is None:
-            if rec.get("type") == "SYSTEM_MESSAGE" and needle in content and "[Message]" in content:
-                landed = rec
+def agy_state():
+    return state_dir() / "antigravity_deliveries.json"
+
+
+def complete_landing(record, landing):
+    mid, wid = record["message_id"], record["wire_id"]
+    if record["expects_response"]:
+        wire_reserve.update(wid, message_id=mid, status="landed")
+    else:
+        wire_reserve.release(wid, message_id=mid, reason="one-way-delivered")
+    record.update(phase="landed", landed_step=landing["step_index"])
+    save_delivery(agy_state(), record)
+
+
+def observe_delivery(record):
+    landing = find_landing(record["conversation_id"], record["wire_id"], record["offset"],
+                           binding_marker(record["message_id"]), record.get("wire_prefix") or
+                           f"[{config.display(record['sender'])}→{config.display('antigravity')}]")
+    if landing and record.get("request_id") and landing.get("requestId") not in (None,record["request_id"]):
+        raise LookupError("Antigravity host request IDs disagree")
+    return landing
+
+
+def finish_observed_landing(record, landing):
+    mid, wid = record["message_id"], record["wire_id"]
+    complete_landing(record, landing)
+    record_reply_route(wire_id=wid, message_id=mid, sender=record["sender"], receiver="antigravity",
+                       reply_addr=record.get("reply_addr"), trace_id=record.get("trace_id"))
+    record_trace_route(trace_id=record.get("trace_id"), member="antigravity", reply_addr=record["target_addr"],
+                       message_id=mid, wire_id=wid, overwrite=record.get("explicit_target", False))
+    write_spool_event(
+        event_id="evt-agy-landed-" + sha256_text(mid)[:48], message_id=mid, wire_id=wid,
+        sender=record["sender"], receiver="antigravity", status="landed", channel="agentapi-send-message",
+        audience=record["audience"], trace_id=record.get("trace_id"), reply_to=record.get("reply_to"),
+        visited=list(dict.fromkeys([*record.get("visited", [record["sender"]]), "antigravity"])),
+        attempt=record.get("attempt", 0), hop=record.get("hop", 1), ttl=max(0, record.get("ttl", 1) - 1),
+        expects_response=record["expects_response"], content_kind=record.get("content_kind", "chat"),
+        body_sha256=record["body_sha256"], body_preview=record.get("body_preview"), body_path=record.get("body_path"),
+        evidence={"conversation_id":record["conversation_id"], "landed_step":landing["step_index"], "exit_code":0},
+    )
+    mark_processed("antigravity", mid, {"wire_id":wid, "landed_step":landing["step_index"]})
+
+
+def reconcile(record, as_json):
+    landing = observe_delivery(record)
+    if landing:
+        finish_observed_landing(record, landing)
+    emit({"status":"delivered" if landing else record["phase"],"delivered":bool(landing),
+          "conversation_id":record["conversation_id"], "message_id":record["message_id"],
+          "wire_id":record["wire_id"], "reconciled":True}, as_json)
+    return 0 if landing else 2
+
+
+def find_answer(record, landing):
+    for rec in iter_records(transcript_full(record["conversation_id"])):
+        if rec.get("step_index", -1) <= landing["step_index"]:
             continue
-        if rec.get("type") == "PLANNER_RESPONSE" and rec.get("status") == "DONE" and needle in content \
-                and content.lstrip().startswith(f"[{config.display(me)}→"):
-            answer = rec
-    return landed, answer
+        kind, body = rec.get("type"), str(rec.get("content", ""))
+        if kind == "USER_INPUT" or (kind == "SYSTEM_MESSAGE" and "[Message]" in body):
+            break
+        if (kind == "PLANNER_RESPONSE" and rec.get("status") == "DONE"
+                and body.lstrip().startswith(record.get("reply_prefix") or f"[{config.display('antigravity')}→{config.display(record['sender'])}]")
+                and re.search(rf"(?<![A-Za-z0-9_])msg-{record['wire_id']}(?![0-9a-fA-F])", body)):
+            return rec
+    return None
 
 
 def prepare_body(
@@ -328,11 +355,7 @@ def prepare_body(
     extra: dict[str, Any] = {}
     cleaned = body.strip()
     if len(cleaned) > INLINE_LIMIT:
-        pdir = payload_dir()
-        pdir.mkdir(parents=True, exist_ok=True)
-        path = pdir / f"msg-{wire_id}_{sender}.md"
-        path.write_text(cleaned + "\n", encoding="utf-8")
-        digest = hashlib.sha256(path.read_bytes()).hexdigest().upper()
+        path, digest = store_payload(cleaned)
         extra = {"payload_path": str(path), "payload_sha256": digest, "payload_chars": len(cleaned)}
         cleaned = (
             f"正文较长（{len(cleaned)} 字），已存为 {path}（SHA256 {digest}）。"
@@ -430,7 +453,16 @@ def send_with_resources(args, resources) -> int:
             allow_loop=args.allow_loop,
         )
         lock_message(resources, me, message_id)
+        route_index()
         prev = is_processed(me, message_id)
+        known = delivery_index(agy_state()).get(message_id)
+        if known and known.get("phase") in ("pending_verify","accepted","landed") and not prev:
+            if (known["sender"] != sender or known["body_sha256"] != body_sha
+                    or (args.to and args.to.strip().lower() not in AUTO_TARGET_TOKENS and known["conversation_id"] != args.to)
+                    or (args.target_addr and not args.to and args.target_addr not in (known["target_addr"], known.get("requested_addr")))
+                    or (trace_id and known.get("trace_id") != trace_id)):
+                raise LookupError("Message ID belongs to a different delivery")
+            return reconcile(known, args.json)
         if prev is not None:
             raise GuardRejectionError(f"重复消息拦截：message_id={message_id} 已于 {prev.get('processed_at')} 处理")
     except GuardRejectionError as exc:
@@ -523,8 +555,27 @@ def send_with_resources(args, resources) -> int:
         step_before = max_step_index(conversation_id)
         if os.environ.get("TRI_BRIDGE_FORCE_SEND_FAIL") == "1":
             raise RuntimeError("forced send-message failure")
-        run_agentapi(endpoint, ["send-message", conversation_id, wire], timeout=60)
+        wire += " " + binding_marker(message_id)
+        record = {"message_id":message_id, "wire_id":wire_id, "conversation_id":conversation_id,
+                  "sender":sender, "phase":"pending_verify", "offset":step_before, "trace_id":trace_id,
+                  "reply_addr":sender_reply_addr, "target_addr":f"agy:{actual_port}/{conversation_id}",
+                  "expects_response":expects_response, "body_sha256":body_sha, "audience":audience}
+        record.update(wire_prefix=f"[{config.display(sender)}→{config.display(me)}]",
+                      reply_prefix=f"[{config.display(me)}→{config.display(sender)}]",
+                      body_preview=text[:500], body_path=effective_body_path, content_kind=args.content_kind,
+                      hop=args.hop, ttl=args.ttl, attempt=args.attempt, visited=visited, reply_to=args.reply_to,
+                      explicit_target=bool(args.to or args.target_addr), requested_addr=args.target_addr)
+        save_delivery(agy_state(), record)
+        receipt = run_agentapi(endpoint, ["send-message", conversation_id, wire], timeout=60)
+        if receipt.get("requestId"):
+            record["request_id"] = receipt["requestId"]
+        record["phase"] = "accepted"
+        save_delivery(agy_state(), record)
     except (LookupError, RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        if "record" in locals() and delivery_index(agy_state()).get(message_id):
+            emit({"status":"pending_verify","wire_id":wire_id,"message_id":message_id,
+                  "error":str(exc),"delivered":False},args.json)
+            return 2
         wire_reserve.release(wire_id, message_id=message_id, reason="failed")
         ev, _ = write_spool_event(
             message_id=message_id, wire_id=wire_id, sender=sender, receiver=me,
@@ -558,7 +609,7 @@ def send_with_resources(args, resources) -> int:
     landed = None
     deadline = time.time() + max(1, args.confirm_seconds)
     while time.time() < deadline:
-        landed = find_landing(conversation_id, wire_id, min_step=step_before)
+        landed = observe_delivery(record)
         if landed:
             break
         time.sleep(1.0)
@@ -566,13 +617,9 @@ def send_with_resources(args, resources) -> int:
     if landed:
         status_spool = "landed"
         status_cli = "delivered"
-        wire_reserve.update(wire_id, message_id=message_id, status="landed")
+        complete_landing(record, landed)
         next_ttl = max(0, args.ttl - 1)
         next_visited = list(dict.fromkeys([*visited, me]))
-        mark_processed(me, message_id, {
-            "wire_id": wire_id, "sender": sender, "conversation_id": conversation_id,
-            "landed_step": landed.get("step_index"),
-        })
         exit_code = 0
     else:
         status_spool = "accepted"
@@ -603,6 +650,7 @@ def send_with_resources(args, resources) -> int:
 
     ev, _ = write_spool_event(
         message_id=message_id, wire_id=wire_id, sender=sender, receiver=me,
+        event_id="evt-agy-landed-" + sha256_text(message_id)[:48] if landed else None,
         status=status_spool, channel="agentapi-send-message", attempt=args.attempt,
         trace_id=trace_id, reply_to=args.reply_to, audience=audience,
         visited=next_visited, hop=args.hop, ttl=next_ttl,
@@ -616,6 +664,9 @@ def send_with_resources(args, resources) -> int:
             "exit_code": exit_code,
         },
     )
+
+    if landed:
+        mark_processed(me,message_id,{"wire_id":wire_id,"landed_step":landed["step_index"]})
 
     result = {
         "status": status_cli,
@@ -649,36 +700,45 @@ def send_with_resources(args, resources) -> int:
 
 
 def cmd_answer(args) -> int:
-    wire_id = args.msg_id.lower()
-    if args.to:
-        conversation_id, _, _ = resolve_target(args.to, require_endpoint=False)
-    else:
-        conversation_id = lookup_conversation_for_wire(wire_id) or resolve_target(None, require_endpoint=False)[0]
-    deadline = time.time() + max(0, args.wait)
-    while True:
-        landed, answer = find_answer(conversation_id, wire_id)
-        if answer or time.time() >= deadline:
-            break
-        time.sleep(2.0)
-
-    if answer:
-        wire_reserve.update(wire_id, status="answered")
-    result = {
-        "msg_id": wire_id,
-        "wire_id": wire_id,
-        "conversation_id": conversation_id,
-        "landed": bool(landed),
-        "status": "answered" if answer else ("pending" if landed else "not-landed"),
-        "answer": answer.get("content") if answer else None,
-        "answer_step": answer.get("step_index") if answer else None,
-    }
-    emit(result, args.json)
-    if answer:
-        if args.output:
-            args.output.parent.mkdir(parents=True, exist_ok=True)
-            args.output.write_text(answer.get("content", "") + "\n", encoding="utf-8")
-        return 0
-    return 3 if landed else 4
+    with ExitStack() as resources:
+        records = delivery_index(agy_state())
+        ref = args.msg_id
+        if re.fullmatch(r"[a-fA-F0-9]{4}",ref):
+            selected = select_delivery(records, wire_id=ref)
+        else:
+            selected = select_delivery(records, message_id=ref)
+        mid = selected["message_id"]
+        lock_message(resources, "antigravity", mid)
+        record = delivery_index(agy_state())[mid]
+        cid, wid = record["conversation_id"], record["wire_id"]
+        if args.to and args.to != cid:
+            raise LookupError("The specified session does not own this message.")
+        deadline = time.monotonic() + max(0, args.wait)
+        while True:
+            landing = observe_delivery(record)
+            answer = find_answer(record, landing) if landing else None
+            if answer or time.monotonic() >= deadline:
+                break
+            time.sleep(1)
+        if landing and not is_processed("antigravity", mid):
+            finish_observed_landing(record, landing)
+        if answer and record["phase"] != "answered":
+            if record["expects_response"]:
+                wire_reserve.update(wid,message_id=mid,status="answered")
+            write_spool_event(event_id="evt-answer-"+sha256_text(mid)[:48], message_id=mid,wire_id=wid,
+                              sender=record["sender"],receiver="antigravity",status="answered",channel="agentapi-send-message",
+                              trace_id=record.get("trace_id"),audience=record["audience"],body_preview=answer["content"],
+                              evidence={"landed_step":landing["step_index"],"answer_step":answer["step_index"],"exit_code":0})
+            record["phase"] = "answered"
+            save_delivery(agy_state(),record)
+        body = answer.get("content") if answer else None
+        emit({"msg_id":wid,"wire_id":wid,"message_id":mid,"conversation_id":cid,"landed":bool(landing),
+              "status":"answered" if answer else ("pending" if landing else "not-landed"),
+              "answer":body,"answer_step":answer.get("step_index") if answer else None},args.json)
+        if answer and args.output:
+            args.output.parent.mkdir(parents=True,exist_ok=True)
+            args.output.write_text(body+"\n",encoding="utf8")
+        return 0 if answer else 3 if landing else 4
 
 
 def cmd_check(args) -> int:
@@ -772,7 +832,7 @@ def main() -> int:
     s.add_argument("--json", action="store_true")
 
     a = sub.add_parser("answer")
-    a.add_argument("--msg-id", required=True)
+    a.add_argument("--msg-id", required=True, help="Full logical message ID or uniquely bound 4-hex wire ID")
     a.add_argument("--to")
     a.add_argument("--wait", type=int, default=0, help="脚本层轮询秒数，默认不等待")
     a.add_argument("--output", type=Path)
@@ -800,7 +860,7 @@ def main() -> int:
     except antigravity_target.Unresolved as exc:
         emit({**exc.details, "hint":"Open a main Antigravity chat. For delivery run in an authorized host environment with ANTIGRAVITY_LS_ADDRESS and ANTIGRAVITY_CSRF_TOKEN."}, True)
         return 4
-    except LookupError as exc:
+    except (LookupError, wire_reserve.ReservationConflictError) as exc:
         emit({"status": "error", "error": str(exc)}, True)
         return 4
     except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as exc:

@@ -5,8 +5,10 @@ body { margin:0; background:var(--bg); color:var(--ink) }
 main { width:min(100%,50rem); margin:auto; padding:clamp(14px,3.6vw,36px) }
 header,.card-head,.summary,.badges,nav { display:flex; align-items:center; gap:.6rem; flex-wrap:wrap }
 header,.card-head { justify-content:space-between }
-header { padding-bottom:1rem; border-bottom:1px solid var(--edge) }
-h1 { margin:0; font-size:clamp(20px,4vw,30px); font-weight:650; letter-spacing:-.03em }
+header { padding-bottom:1rem; border-bottom:1px solid var(--edge); align-items:flex-start }
+h1 { margin:0; font-size:clamp(16px,2.3vw,21px); line-height:1.35; font-weight:650; letter-spacing:-.02em }
+header > div { min-width:0; flex:1 1 12rem }
+h1 { white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
 button,select { font:inherit; color:inherit; border:1px solid var(--edge); border-radius:5px; background:var(--bg); padding:.33rem .6rem }
 button,summary,select { cursor:pointer }
 button:hover,summary:hover { background:var(--soft) }

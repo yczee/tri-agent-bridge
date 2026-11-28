@@ -219,6 +219,7 @@ function answerPayload(entry, answeredAt) {
     ok: true,
     status: entry.status,
     requestId: entry.requestId,
+    cursorBefore: entry.cursor,
     sessionId: entry.sessionId,
     msg_id: entry.msgId,
     msg_id_echoed: echoed,

@@ -1,4 +1,4 @@
-# ARCHITECTURE — tri-agent-bridge
+# ARCHITECTURE — DSH、Antigravity、Codex Desktop三代理桥 (`tri-agent-bridge`)
 
 > A self-contained, Windows-first local live-session bridge and read-only UI Sidecar connecting **Antigravity**, **Codex Desktop**, and **DeepSeek Harness (DSH)**.
 
@@ -29,7 +29,7 @@ DSH Plugin (Node.js) ◀── serves loopback HTTP to L3 dsh_client.py (no Pyth
 Wizards (.cmd / .ps1) ──▶ invoke install.ps1, L4 CLIs, and Sidecar --demo (never mutate events.jsonl directly)
 ```
 
-- Lower layers MUST NOT import higher layers (`L0` imports stdlib only; `L1` imports only `L0`; `L2` imports only `L0–L1`; `L3` imports only `L0–L2`; `L4` imports `L0–L3`; `cli_manage.py` may also call sibling L4 `check` helpers only if read-only, OR keep L4 strictly importing `L0–L3` — prefer keeping all L4 modules importing `L0–L3` only and calling sibling CLIs or shared L3/L2 helpers so strict `level_import < level` holds!).
+- Lower layers MUST NOT import higher layers (`L0` imports stdlib only; `L1` imports only `L0`; `L2` imports only `L0–L1`; `L3` imports only `L0–L2`; `L4` imports only `L0–L3`). Same-layer Python `import` is forbidden; sibling L4 coordination (such as `cli_manage.py doctor`) must use read-only subprocess CLI invocation or shared L0–L3 helpers.
 - `scripts/check_arch.py` enforces strict `imported_level < level` DAG via Python AST and fails CI/review on any violation.
 
 ## 3. Hard Architectural Invariants (Forbidden List)

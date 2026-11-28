@@ -2,12 +2,12 @@
 from __future__ import annotations
 
 from bridge import config
+from bridge.event_spool import bound_dsh_answer, delivery_index, select_delivery
 import argparse
 import json
 import re
 import secrets
 import sys
-import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -15,7 +15,6 @@ from pathlib import Path
 
 DEFAULT_WAIT = 60
 MAX_REPLY_WAIT = 60
-POLL_INTERVAL = 2
 WIRE_MSG_RE = re.compile(r"\[msg-([0-9a-f]{4})\]", re.IGNORECASE)
 WIRE_DIRECTION_RE = re.compile(r"^\s*(\[[^\[\]→]+→[^\[\]→]+\])\s*(.*)$", re.DOTALL)
 
@@ -39,11 +38,6 @@ def bridge_base(url: str) -> str:
 
 def info_url(url: str) -> str:
     return f"{bridge_base(url)}/info"
-
-
-def answer_url(url: str, request_id: str) -> str:
-    query = urllib.parse.urlencode({"requestId": request_id})
-    return f"{bridge_base(url)}/answer?{query}"
 
 
 class UnresolvedTarget(RuntimeError):
@@ -230,19 +224,24 @@ def send(args: argparse.Namespace, url: str, task: str) -> int:
     return 1
 
 
-def query_answer(args: argparse.Namespace, url: str) -> int:
-    deadline = time.monotonic() + max(1, min(MAX_REPLY_WAIT, args.wait))
-    result: dict = {}
-    while True:
-        try:
-            result = http_json(answer_url(url, args.answer), token=args.token, timeout=15)
-        except RuntimeError as exc:
-            print(str(exc), file=sys.stderr)
-            return 2
-        status = result.get("status")
-        if not args.poll or status != "pending" or time.monotonic() >= deadline:
-            break
-        time.sleep(POLL_INTERVAL)
+def query_answer(args: argparse.Namespace) -> int:
+    state = config.settings()["state_dir"]
+    records = {}
+    try:
+        for name in ("outbound_state.json", "send_to_dsh_state.json"):
+            for mid, record in delivery_index(state / name).items():
+                if record.get("request_id") == args.answer:
+                    records[(name, mid)] = record
+        owner = select_delivery(records, request_id=args.answer)
+        if args.url and config.loopback(args.url) != owner.get("url"):
+            raise LookupError("The supplied endpoint does not own the request.")
+        result = bound_dsh_answer(owner, args.token, min(args.wait, MAX_REPLY_WAIT) if args.poll else 0)
+    except (LookupError, ValueError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 4
+    except (RuntimeError, OSError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
     print_result(result, args.json)
     write_answer(args.output, result)
     if result.get("status") in {"answered", "no-assistant-text"}:
@@ -260,10 +259,10 @@ def main(argv=None) -> int:
         raise SystemExit("--answer 不能和发送参数或 --reply 同时使用")
     if args.poll and not args.answer:
         raise SystemExit("--poll 只能配合 --answer 使用")
+    if args.answer:
+        return query_answer(args)
     url = resolve_url(args.url, args.url_file)
     if args.check:
         return check(url, args.token)
-    if args.answer:
-        return query_answer(args, url)
     task = read_task(args)
     return send(args, url, task)

@@ -169,6 +169,52 @@ class RoutingTests(unittest.TestCase):
                 bridge.codex_check()
             self.assertEqual(run.call_args.args[0][1:], ["queue", "--help"])
 
+    def test_accepted_and_interrupted_queue_reconcile_without_resubmission(self):
+        for mid in ("waiting","interrupted"):
+            options={"thread":self.a,"message_id":mid,"confirm_seconds":"0"}
+            wires=[]
+            def queue(cmd,**kw):
+                wires.append(cmd[-1])
+                if mid=="interrupted": raise KeyboardInterrupt
+                return argparse.Namespace(returncode=0,stdout="queued",stderr="")
+            with patch.object(bridge,"find_codex",return_value=Path("codex.exe")),patch.object(bridge.subprocess,"run",side_effect=queue):
+                if mid=="waiting":
+                    self.assertEqual(self.send(**options),2)
+                else:
+                    with self.assertRaises(KeyboardInterrupt): self.send(**options)
+                self.assertEqual(self.send(**options),2)
+                path=next((self.base/"sessions").glob("*"+self.a+".jsonl"))
+                with path.open("a",encoding="utf8") as stream:
+                    stream.write(json.dumps({"payload":{"role":"user","content":[{"text":wires[0]}]}})+"\n")
+                self.assertEqual(self.send(**options),0)
+                self.assertEqual(len(wires),1)
+            self.assertTrue(self.output[-1]["reconciled"])
+
+    def test_explicit_and_reply_routes_reject_ineligible_threads(self):
+        for tid in (self.thread(archived=1),self.thread(origin="other")):
+            with patch.object(bridge,"find_codex",side_effect=AssertionError("invalid target")):
+                self.assertEqual(self.send(thread=tid),4)
+                spool.record_reply_route(message_id="origin-"+tid,wire_id=None,sender="codex",receiver="antigravity",
+                                         trace_id="case",reply_addr="codex/"+tid)
+                self.assertEqual(self.send(reply_to="origin-"+tid),4)
+
+    def test_codex_anchor_and_next_input_bound_the_reply(self):
+        path=next((self.base/"sessions").glob("*"+self.a+".jsonl"))
+        def append(role,body):
+            with path.open("a",encoding="utf8") as stream:
+                stream.write(json.dumps({"payload":{"role":role,"content":[{"text":body}]}})+"\n")
+        old="[Antigravity→Codex] [msg-abcd] "+spool.binding_marker("old")
+        append("user",old);append("assistant","[Codex→Antigravity] msg-abcd old")
+        stat=path.stat()
+        rec={"session_file":str(path),"offset":stat.st_size,"file_id":[stat.st_dev,stat.st_ino],
+             "message_id":"new","wire_id":"abcd","sender":"antigravity"}
+        append("user",old)
+        self.assertEqual(bridge.codex_turn(rec),(False,None,False))
+        append("user",old.replace(spool.binding_marker("old"),spool.binding_marker("new")))
+        append("assistant","[Codex→Antigravity] msg-abcd current")
+        append("user","next question");append("assistant","[Codex→Antigravity] msg-abcd later")
+        self.assertEqual(bridge.codex_turn(rec),(True,"[Codex→Antigravity] msg-abcd current",True))
+
     def test_priority_routes_ignore_invalid_pin(self):
         target.set_mode(bridge.codex_target_file(),str(uuid4()))
         addr="codex/"+self.b

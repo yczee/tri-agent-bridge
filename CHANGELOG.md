@@ -1,6 +1,6 @@
 # Changelog
 
-All notable changes to `tri-agent-bridge` are documented in this file.
+All notable changes to **DSH、Antigravity、Codex Desktop三代理桥** (`tri-agent-bridge`) are documented in this file.
 
 ## [0.1.0] - 2026-11-28
 

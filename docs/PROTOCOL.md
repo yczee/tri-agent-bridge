@@ -1,6 +1,6 @@
-# 通信协议与状态机规范（Protocol v1）
+# DSH、Antigravity、Codex Desktop三代理桥 · 通信协议与状态机规范（Protocol v1）
 
-本文档定义 `tri-agent-bridge` 的线路格式、统一事件信封、原子 Spool 归并、窗口回邮路由、`wire_id` 并发保留、双向静音与防循环机制。
+本文档定义 **DSH、Antigravity、Codex Desktop三代理桥**（`tri-agent-bridge`）的线路格式、统一事件信封、原子 Spool 归并、窗口回邮路由、`wire_id` 并发保留、双向静音与防循环机制。
 
 ---
 
@@ -125,11 +125,14 @@
 
 ---
 
-## 5. A-严格 `wire_id` 并发保留
+## 5. A-严格 `wire_id` 并发保留与投递状态对账
 
 所有出站入口共享 `wire_reserve.json` + 独占锁 `wire_reserve.lock`：
-- 状态为 `reserved`、`accepted`、`landed`、`pending` 时保持占用，绝不重复分配活动 4hex；
-- 发生 `failed`、确认未落地超 `600` 秒、或达到终态 `answered` 后释放并留痕；
+- 状态为 `reserved`、`accepted`、`landed`、`pending` 时保持占用，绝不重复分配活动 4hex；更新或释放保留必须核对 `message_id` 所有者，短号出现歧义一律 fail-closed 返回退出码 `4`；
+- 发生 `failed`、确认未落地超 `600` 秒、单向消息（`expects_response: false`）确认落地、或达到终态 `answered` 后按完整 `message_id` 释放并留痕（Antigravity 首次取答成功写一次可去重的 `answered` 事件）；
+- **防桌面端重复入队**：桌面端投递持久化记录 `pending_verify` → `accepted` → `landed` 状态及发送前游标/偏移与宿主请求标识；已受理或待核实的同 `message_id` 重试只对账查询原任务，绝不重复向桌面队列排入新消息；
+- **长正文保全与索引损坏保护**：超长正文按实际 UTF-8 字节 SHA256 + 随机后缀以排他方式落盘，绝不因 4hex 短号复用覆盖历史原文；投递/去重/回邮/保留索引若遇文件损坏或类型非法，一律拒绝覆写并保留原件；
+- **取答安全边界**：DSH 取答每次轮询前重读当前 `bridge.url` 核实端点归属，绝不向已过期的历史端口携带令牌（端点变化且无法确认归属时返回退出码 `4`）；Antigravity `answer --msg-id` 可传完整逻辑 ID 或唯一四位短号，仅采信本条入站至下一次输入之间的本轮回复。
 - 若保留器被禁用或发生冲突，一律拒绝发送并返回退出码 `6`（`reason: "wire_reserve_not_integrated"` 或冲突原因）。
 
 ---
@@ -140,7 +143,7 @@
 
 发送前先读取并验证策略。显式指定可见成员时，接收方须属于该集合。再检查 `outbound.<receiver>.muted` 和 `inbound.<sender>.muted`。Antigravity 入站适配器还检查 `inbound.<receiver>.muted`。双人协作时，在两个方向都静音第三方。
 
-策略文件缺失/损坏/格式非法一律 **fail-closed 返回退出码 `5`**（`status: "rejected"`, `reason: "policy_unreadable"`），绝不放行。命中静音写入不含未授权正文和路径的审计事件。Sidecar 在按视角筛选时对无权成员整条裁剪（含 `body_preview`、`body_path`、`body_sha256`）。
+策略文件缺失/损坏/格式非法一律 **fail-closed 返回退出码 `5`**（`status: "rejected"`, `reason: "policy_unreadable"`），绝不放行。命中静音写入不含未授权正文和路径的审计事件。Sidecar（仅持有效本机 `operator` 令牌访问）在按 `viewer` 视角筛选时对无权成员整条裁剪（含 `body_preview`、`body_path`、`body_sha256`）。
 
 ### 防循环与幂等（退出码 `7`）
 
@@ -160,10 +163,10 @@
 
 ### Codex Desktop（`bridge/codex_target.py`）
 - 只读查询本机 `state_5.sqlite` 与 `thread_history_1.sqlite` 并补读 rollout 尾部；
-- 仅选择未归档的 Codex Desktop 用户主线程；以桌面端 UUID v4 `clientId` 区分真人发言，排除队列回执、UUID v7 与系统上下文；
-- 默认要求 180 分钟内有可核实本人发言，并列/超龄/证据不足均 fail-closed 返回退出码 `4`；手动钉选不受 180 分钟限制。
+- **共用目标资格校验**：无论自动追窗、显式 `--thread` / `--target-addr` / `--reply-to` 还是手工钉选，均统一校验目录数据库可证明该线程为未归档的 Codex Desktop 用户主会话且 rollout 文件可用（缺资格证据返回退出码 `4`）；
+- 自动追窗额外要求 180 分钟内有可核实的桌面 UUID v4 真人发言（排除队列回执、UUID v7 与系统上下文）；显式定向、回邮与手工钉选免除 180 分钟活跃时限。
 
 ### DeepSeek Harness（`plugins/dsh-bridge/auto-target.js`）
 - 由 `client.js` 每 15 秒上报当前聚焦窗口与会话心跳（45 秒超时）；
 - 新任务首发优先投递至当前聚焦且非归档的主会话（空白会话策略由 `autoBlankPolicy` 控制）；
-- 无法判定焦点时扫描最近本人发言（排除桥接 `gpt-` / 审计记录中的消息 ID），平局或截断返回退出码 `4`。
+- 无法判定焦点时扫描最近本人发言（排除当前桥接 `tri-`、兼容旧前缀 `gpt-` 及审计记录中已知的 RPC ID），平局或截断返回退出码 `4`。

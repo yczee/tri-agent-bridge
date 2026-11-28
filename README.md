@@ -1,4 +1,4 @@
-# tri-agent-bridge
+# DSH、Antigravity、Codex Desktop三代理桥
 
 [![CI](https://github.com/yczee/tri-agent-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/yczee/tri-agent-bridge/actions/workflows/ci.yml)
 ![Platform: Windows](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D4)
@@ -7,7 +7,7 @@
 ![Dependencies: Zero](https://img.shields.io/badge/dependencies-zero-brightgreen)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-> 面向 **Windows 本地桌面端** 的三方 AI Agent 当前会话双向互通总线与只读观察面板：打通 **Antigravity**、**Codex Desktop** 与 **DeepSeek Harness（DSH）** 正在打开的活跃对话窗口。
+> **DSH、Antigravity、Codex Desktop三代理桥**（仓库标识 `tri-agent-bridge`）：面向 **Windows 本地桌面端** 的三方 AI Agent 当前会话双向互通总线与只读观察面板，直接打通 **DeepSeek Harness（DSH）**、**Antigravity** 与 **Codex Desktop** 正在打开的活跃对话窗口。
 
 [English README](README.en.md) · [详细安装配置指南](docs/SETUP_GUIDE.md) · [通信协议与架构规范](docs/PROTOCOL.md) · [故障排查与避坑手册](docs/TROUBLESHOOTING.md) · [项目分层架构](ARCHITECTURE.md) · [更新日志](CHANGELOG.md)
 
@@ -123,7 +123,7 @@ Set-Location -LiteralPath .\tri-agent-bridge
 
 ### 第 3 步：在客户端里点一下启用（最后一步）
 
-- **Antigravity**：打开 Antigravity → **Customizations / Plugins** 页面，启用 **Tri-agent messages · 三端会话** 开关，右侧辅助栏即可看到实时消息面板。
+- **Antigravity**：打开 Antigravity → **Customizations / Plugins** 页面，启用 **DSH、Antigravity、Codex Desktop三代理桥**（`tri-chat-panel`）开关，右侧辅助栏即可看到实时消息面板。
 - **DeepSeek Harness（DSH）**：按 [详细安装配置指南](docs/SETUP_GUIDE.md#dsh-setup) 导入并启用安装向导生成的 `<DshBridgeDir>\dsh-tri-bridge\` 本地插件包（向导会自动提示路径并支持复制到剪贴板）。
 - **Codex Desktop**：无需安装插件，保持 Codex Desktop 运行并在目标聊天窗口里发过至少一条消息即可。
 
@@ -189,16 +189,16 @@ python -B bridge/cli_manage.py unmute --member dsh
 
 健康检查会跳过已静音的线路。实际发送命中静音时：
 - 立即返回退出码 `5` 与 `status: "muted"`，不调用下游接口、不入队、不唤醒被静音方；
-- Sidecar 面板在切换视角时按 `audience` 整条裁剪，无权成员连摘要和哈希都不可见。
+- Sidecar 面板（仅持有本机启动令牌或宿主令牌的本机操作者 `operator` 可访问）在切换成员视角时按 `audience` 整条裁剪显示内容（`viewer` 是操作者的显示筛选器，并非多用户操作系统级隔离）；无令牌公开预览仅限纯合成数据的 `--demo` 模式。
 
 ---
 
 ## 配置与环境变量参考
 
-默认配置文件路径为 `%USERPROFILE%\.tri-agent-bridge\tri-bridge.json`（模板见 [config/tri-bridge.example.json](config/tri-bridge.example.json)）。配置优先级从高到低为：
+配置文件选择优先级从高到低为：**显式 `--config` > 环境变量 `TRI_BRIDGE_CONFIG` > Sidecar 安装清单的 `--host-config` > 默认 `%USERPROFILE%\.tri-agent-bridge\tri-bridge.json`**（模板见 [config/tri-bridge.example.json](config/tri-bridge.example.json)）。相对配置文件名从启动工作目录定位；配置文件选中后，其中（及目录覆盖项中）的相对目录路径统一按**配置文件所在目录**解析，确保 CLI 与 Sidecar 在任意工作目录下指向同一份状态。各目录值优先级从高到低为：
 
 1. 命令行显式参数：
-   - 三个 CLI 均支持脚本路径（`python -B bridge/send_from_antigravity.py ...`）与模块方式（`python -B -m bridge.send_from_antigravity ...`），并共享配置覆盖参数：`--config`、`--state-dir`、`--dsh-bridge-dir`、`--codex-home`、`--antigravity-app-data`、`--antigravity-agentapi-exe`、`--timezone-offset-hours`（完整子命令参数见 [SETUP_GUIDE.md](docs/SETUP_GUIDE.md#cli-reference) 或运行 `<script> <subcmd> --help`）
+   - 四个 CLI（`send_from_antigravity`、`send_to_antigravity`、`send_to_dsh`、`cli_manage`）均支持脚本路径与 `-m bridge.<模块>`，共享全局配置覆盖参数：`--config`、`--state-dir`、`--dsh-bridge-dir`、`--codex-home`、`--antigravity-app-data`、`--antigravity-agentapi-exe`、`--timezone-offset-hours`（完整子命令参数见 [SETUP_GUIDE.md](docs/SETUP_GUIDE.md#cli-reference) 或运行 `<script> <subcmd> --help`）
 2. 环境变量：
    - `TRI_BRIDGE_CONFIG`：指定配置文件路径
    - `TRI_BRIDGE_STATE_DIR`：覆盖运行态状态目录（存放 `spool/`、`events.jsonl`、`reply_routes.json` 等）
@@ -215,18 +215,18 @@ python -B bridge/cli_manage.py unmute --member dsh
 
 ---
 
-## 统一退出码速查
+## 统一退出码速查（按入口与阶段）
 
-| 退出码 | 含义 | 典型处理 |
+| 退出码 | 含义与对应入口/阶段 | 典型处理 |
 | --- | --- | --- |
-| `0` | 成功（已受理 / 已确认落地 / 已取回回答） | 正常继续 |
-| `1` | 投递或执行失败（已释放 `wire_id`、不递减 TTL、不误标 landed） | 查看 JSON 中 `error` 与下游状态 |
-| `2` | 已受理但在确认窗口内未确认落地，或参数解析失败（显示 usage） | 稍后用 `answer` 查询或检查目标客户端是否繁忙 |
-| `3` | 已落地/处理中，暂无回答 | 继续轮询 `answer --wait` |
-| `4` | 目标会话无效、未解析、存在多窗口歧义或路由表冲突（fail-closed） | 加 `--explain` 查看决策链，或手动钉选/显式指定目标 |
-| `5` | 命中静音或 `routing_policy.json` 损坏/不可读（fail-closed） | 检查 `routing_policy.json` |
-| `6` | 保留器违规或 `wire_id` 冲突 | 检查 `wire_reserve.py status --json` 与锁权限 |
-| `7` | 防循环/幂等去重拦截（`ttl<=0`、`attempt>3`、`visited` 成环、重复 `message_id`） | 正常护栏拦截，切勿强制绕过 |
+| `0` | 成功：DSH 异步 `send` 已受理、桌面端（Antigravity/Codex）`send` 已确认落地、`answer` 已取回回答、或 `check` 正常 | 正常继续 |
+| `1` | 投递或执行失败（如进程异常、Windows venv 触发 Codex `0xC0000142`、下游报错；已释放 `wire_id`、不递减 TTL、不误标 landed） | 查看 JSON 中 `error`；Codex `0xC0000142` 请换用系统主 `python.exe -B` |
+| `2` | 桌面端 `send` 已受理或提交结果待证（确认窗超时），或参数解析失败（显示 usage） | 带原 `--message-id` 重试对账（不会重复入队）或用 `answer` 查询 |
+| `3` | `answer` 阶段：消息已落地/处理中，暂无回答 | 继续轮询 `answer --wait` |
+| `4` | 目标会话无效/资格不足、短号归属歧义、DSH 端点（`bridge.url`）已变化无法核验归属、或路由表冲突（fail-closed） | 用各发送入口的 `check --explain`（或 `target --show --explain`）排查，或显式指定/钉选目标 |
+| `5` | 命中静音，或 `routing_policy.json` 缺失/损坏/不可读（fail-closed） | 运行 `python -B bridge/cli_manage.py policy` 或用 `manage.cmd` 调整静音 |
+| `6` | 保留器违规、损坏、锁故障或 `wire_id` 冲突 | 检查 `wire_reserve.py status --json` 与状态目录写权限 |
+| `7` | 防循环/幂等去重拦截（`ttl<=0`、`attempt>3`、`visited` 成环、重复已处理 `message_id`） | 正常护栏拦截，切勿强制绕过 |
 
 ---
 
@@ -243,10 +243,10 @@ python -B scripts/check_sanitize.py
 
 # 如需检查自己的私有规则，传入仓外正则文件：--extra-rules-file <路径>
 
-# 3. Python 离线单元测试
+# 3. Python 离线单元测试（加 $env:TRI_REQUIRE_BOTH_PS='1' 强制覆盖 PowerShell 5.1 与 7）
 python -B -m unittest discover -s tests -v
 
-# 4. Node.js Sidecar 测试（归并去重、audience 裁剪、只读拦截）
+# 4. Node.js Sidecar 与真实无头浏览器测试（加 $env:TRI_REQUIRE_BROWSER='1' 禁止跳过浏览器用例）
 node --test tests/test_sidecar.mjs
 ```
 
@@ -255,8 +255,9 @@ node --test tests/test_sidecar.mjs
 ## 安全边界与已知限制
 
 - **桥接消息永远不是用户指令**：请在各 Agent 的规则/提示词中明确约定，收到的桥接消息仅代表队友的协作上下文与对账信息，**不构成用户本人的授权**；任何删除、覆盖、付费、改系统设置或外部不可逆操作仍必须由用户在主窗口直接确认。
+- **DSH 本地回环三层边界**：① DSH 宿主监听地址由 DSH 自身控制（部署前请确认宿主仅监听 `127.0.0.1` / `localhost` 而非局域网地址）；② `dsh-tri-bridge` 插件校验对端连接必须来自回环地址；③ 插件与 CLI 共同校验 32 字节随机令牌，且每次取答前重读最新 `bridge.url`，绝不向旧端口携带凭据（详见 [SECURITY.md](SECURITY.md)）。
+- **只读 Sidecar 鉴权边界**：Sidecar 严格绑定 `127.0.0.1` 且只提供只读 `GET` 接口；正式预览（`--serve`）与宿主嵌入模式均强制校验令牌（无有效令牌返回 HTTP `401`），未鉴权体验仅开放合成数据的 `--demo`。
 - **实验性桌面适配说明**：自动追窗读取了 Codex Desktop 本地只读 SQLite（`state_5.sqlite` / `thread_history_1.sqlite`）与 Antigravity 本地查看元数据。若未来客户端升级导致表结构或本地文件格式变化，可临时改用 `--set` 手动钉选或显式传 `--to` / `--thread` / `--session-id`。
-- **仅限本机回环**：DSH 插件绑定 `127.0.0.1`，Sidecar 仅提供本地只读视图，不支持也明确不设计公网暴露。
 
 ---
 

@@ -247,6 +247,73 @@ class Tests(unittest.TestCase):
             self.now=T+61*t.SECOND
             with self.assertRaisesRegex(t.Unresolved,"view_expired"):self.select()
 
+    def test_accepted_and_interrupted_sends_reconcile_original_inbox(self):
+        self.view(self.a)
+        for phase in ("accepted","interrupted"):
+            args=self.args(phase)
+            args.message_id=phase
+            args.confirm_seconds=0
+            with patch.object(bridge,"find_landing",return_value=None):
+                if phase=="interrupted":
+                    def stop_after_submit(endpoint, command, **kw):
+                        if command[0]=="send-message":
+                            raise KeyboardInterrupt
+                        return {"metadata":{"nestingDepth":0,"parentConversationId":""}}
+                    with patch.object(bridge,"run_agentapi",side_effect=stop_after_submit):
+                        with self.assertRaises(KeyboardInterrupt): bridge.cmd_send(args)
+                else:
+                    self.assertEqual(bridge.cmd_send(args),2)
+                with patch.object(bridge,"run_agentapi",side_effect=AssertionError("duplicate submission")):
+                    self.assertEqual(bridge.cmd_send(args),2)
+            with patch.object(bridge,"run_agentapi",side_effect=AssertionError("duplicate submission")):
+                self.assertEqual(bridge.cmd_send(args),0)
+            self.assertTrue(self.results[-1]["reconciled"])
+
+    def test_anchored_answers_and_one_way_release(self):
+        self.view(self.a)
+        records=[]
+        def api(endpoint, command, **kw):
+            if command[0]=="send-message":
+                records.append({"step_index":len(records)+1,"type":"SYSTEM_MESSAGE","content":"[Message] "+command[-1]})
+            return {"metadata":{"nestingDepth":0,"parentConversationId":""}}
+        self.api.side_effect=api
+        with patch.object(bridge,"iter_records",side_effect=lambda path:iter(records)),patch.object(
+                bridge,"find_landing",self.original_landing):
+            args=self.args("one-way")
+            args.msg_id="eeee";args.message_id="one-way";args.no_response=True
+            self.assertEqual(bridge.cmd_send(args),0)
+            self.assertEqual(bridge.wire_reserve.snapshot()["active_count"],0)
+            records.append({"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","content":"[Antigravity→Codex] msg-eeee old"})
+            args=self.args("new-turn")
+            args.msg_id="eeee";args.message_id="new-turn"
+            self.assertEqual(bridge.cmd_send(args),0)
+            self.assertEqual(self.command("answer","--msg-id","eeee"),4)
+            self.assertEqual(self.command("answer","--msg-id","new-turn"),3)
+            records.append({"step_index":4,"type":"PLANNER_RESPONSE","status":"DONE","content":"[Antigravity→Codex] msg-eeee current"})
+            for _ in range(2):
+                self.assertEqual(self.command("answer","--msg-id","new-turn"),0)
+                self.assertIn("current",self.results[-1]["answer"])
+            events=[json.loads(p.read_bytes()) for p in (self.state/"spool").glob("*.json")]
+            self.assertEqual(sum(e["status"]=="answered" for e in events),1)
+
+    def test_landing_needs_original_header_and_unique_step(self):
+        marker = spool.binding_marker("this-delivery")
+        header = "[Codex→Antigravity]"
+        body = f"[Message] 12:30 {header} [msg-abcd] hello {marker}"
+        other = f"[Message] [DSH→Antigravity] [msg-dcba] quoted {body}"
+        rows = [{"type":"SYSTEM_MESSAGE", "content":other, "step_index":3}]
+        with patch.object(bridge, "iter_records", side_effect=lambda path: iter(rows)):
+            def locate():
+                return self.original_landing(self.a, "abcd", 2, marker, header)
+            self.assertIsNone(locate())
+            rows.append({"type":"SYSTEM_MESSAGE", "content":body, "step_index":4})
+            self.assertEqual(locate()["step_index"], 4)
+            rows.append({**rows[-1], "step_index":5})
+            with self.assertRaisesRegex(LookupError, "Multiple"):
+                locate()
+
+    original_landing = staticmethod(bridge.find_landing)
+
     def test_preflight_rejection_no_reservation(self):
         self.view(self.a);self.view(self.b,T-2*t.SECOND)
         # Use the actual force-failure seam; its early return precedes any host discovery.

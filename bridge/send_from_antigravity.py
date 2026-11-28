@@ -4,9 +4,6 @@ from __future__ import annotations
 from contextlib import ExitStack
 
 import argparse
-import datetime as dt
-import glob
-import hashlib
 import json
 import os
 import re
@@ -32,6 +29,8 @@ if __name__ == "__main__":
 from bridge import wire_reserve
 from bridge import codex_target
 from bridge.event_spool import dsh_first_route, dsh_preview, dsh_trace_lock, dsh_mode, DshTargetError, dsh_set_target
+from bridge.event_spool import binding_marker, bound_dsh_answer, delivery_index, select_delivery, save_delivery, store_payload
+from bridge.event_spool import settle_dsh_reservation
 from bridge.event_spool import (
     ALLOWED_CONTENT_KINDS,
     DEFAULT_TTL,
@@ -47,6 +46,7 @@ from bridge.event_spool import (
     format_wire,
     is_processed,
     lock_message,
+    route_index,
     lookup_reply_route,
     mark_processed,
     new_message_id,
@@ -59,7 +59,7 @@ from bridge.event_spool import (
     validate_loop_guards,
     write_spool_event,
 )
-from bridge.wire_reserve import file_lock, ReserveError, atomic_write_json, state_dir
+from bridge.wire_reserve import ReserveError, state_dir
 
 TARGETS = ("codex", "dsh")
 
@@ -89,27 +89,8 @@ def audit_file() -> Path:
     return state_dir() / "bridge.log.jsonl"
 
 
-def payload_dir() -> Path:
-    return state_dir() / "payloads"
-
-
 def load_state() -> dict[str, Any]:
-    p = outbound_state_file()
-    if p.is_file():
-        try:
-            data = json.loads(p.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                return data
-        except (OSError, json.JSONDecodeError):
-            pass
-    return {}
-
-
-def save_state(changes: dict[str, Any]) -> None:
-    with file_lock(outbound_state_file().with_suffix(".lock")):
-        data = load_state()
-        data.update(changes)
-        atomic_write_json(outbound_state_file(), data)
+    return delivery_index(outbound_state_file())
 
 
 def audit(record: dict[str, Any]) -> None:
@@ -134,15 +115,6 @@ def emit(result: dict[str, Any], as_json: bool) -> None:
             print(f"{key}: {result[key]}")
 
 
-def ts_epoch(value: str | None) -> float | None:
-    if not value:
-        return None
-    try:
-        return dt.datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
-    except ValueError:
-        return None
-
-
 def prepare_wire(
     sender: str,
     target: str,
@@ -155,11 +127,7 @@ def prepare_wire(
     cleaned = body.strip()
     extra: dict[str, Any] = {}
     if inline_limit is not None and len(cleaned) > inline_limit:
-        pdir = payload_dir()
-        pdir.mkdir(parents=True, exist_ok=True)
-        path = pdir / f"msg-{wire_id}_{sender}_to_{target}.md"
-        path.write_text(cleaned + "\n", encoding="utf-8")
-        digest = hashlib.sha256(path.read_bytes()).hexdigest().upper()
+        path, digest = store_payload(cleaned)
         extra = {"payload_path": str(path), "payload_sha256": digest, "payload_chars": len(cleaned)}
         cleaned = (
             f"正文较长（{len(cleaned)} 字），已存为 {path}（SHA256 {digest}）。"
@@ -376,14 +344,12 @@ def send_dsh(
         "request_id": request_id,
         "session_id": session_id, "blank": resp.get("blank"), "running": resp.get("running"), "decisionChain": resp.get("decisionChain"),
         "url": url,
+        "cursor": resp.get("cursor", resp.get("cursorBefore")),
         "sent_at": now_iso(),
         "sent_at_epoch": time.time(),
         "status": "accepted",
     }
-    st = {}
-    st[wire_id] = record
-    st[message_id] = record
-    save_state(st)
+    save_delivery(outbound_state_file(),record)
 
     ev, _ = write_spool_event(
         message_id=message_id, wire_id=wire_id, sender=sender, receiver="dsh",
@@ -435,18 +401,7 @@ def answer_dsh(rec: dict[str, Any], wait: int, token_arg: str, output: Path | No
     request_id = rec.get("request_id")
     if not request_id:
         raise LookupError(f"msg-{rec.get('msg_id')} 缺少 request_id 记录")
-    url = dsh_call_url(rec.get("url"))
-    token = dsh_token(token_arg)
-    query = urllib.parse.urlencode({"requestId": request_id})
-    ans_url = f"{dsh_base(url)}/answer?{query}"
-
-    deadline = time.time() + max(0, min(MAX_POLL_WAIT, wait))
-    resp: dict[str, Any] = {}
-    while True:
-        resp = http_json(ans_url, token=token, timeout=15)
-        if resp.get("status") != "pending" or time.time() >= deadline:
-            break
-        time.sleep(2.0)
+    resp = bound_dsh_answer(rec, dsh_token(token_arg), wait)
 
     raw_status = resp.get("status") or "unknown"
     req_echo = resp.get("request_echo_seen") if "request_echo_seen" in resp else None
@@ -455,16 +410,11 @@ def answer_dsh(rec: dict[str, Any], wait: int, token_arg: str, output: Path | No
     wire_id = rec.get("wire_id") or rec.get("msg_id")
     message_id = rec.get("message_id") or f"mid-legacy-{wire_id}"
 
+    settle_dsh_reservation(rec,resp)
     if raw_status in {"answered", "no-assistant-text"}:
-        if wire_id:
-            wire_reserve.update(wire_id, message_id=rec.get("message_id"), status="answered", request_id=request_id)
-        if rec.get("message_id"):
-            mark_processed("dsh", rec["message_id"], {"wire_id": wire_id, "request_id": request_id})
+        mark_processed("dsh",message_id,{"wire_id":wire_id,"request_id":request_id})
         spool_status = "answered"
     elif raw_status == "pending":
-        if wire_id:
-            wire_reserve.update(wire_id, message_id=rec.get("message_id"),
-                                status="landed" if req_echo is True else "pending", request_id=request_id)
         spool_status = "landed" if req_echo is True else "accepted"
     else:
         spool_status = "failed"
@@ -563,13 +513,6 @@ def find_codex(explicit: str | None = None) -> Path:
     return located
 
 
-def codex_session_file(thread_id: str) -> Path | None:
-    hits = glob.glob(str(config.settings()["codex_home"] / "sessions" / "**" / f"rollout-*-{thread_id}.jsonl"), recursive=True)
-    if not hits:
-        return None
-    return Path(max(hits, key=os.path.getmtime))
-
-
 def recent_codex_threads(limit: int = 8) -> list[dict[str, Any]]:
     return codex_target.ranked(config.settings()["codex_home"], audit_file())[:limit]
 
@@ -580,16 +523,7 @@ def resolve_codex_thread(explicit):
         return row, mode
     if not UUID_RE.fullmatch(explicit):
         raise codex_target.Unresolved("codex_thread_invalid")
-    path = codex_session_file(explicit)
-    if path is None:
-        raise codex_target.Unresolved("codex_thread_unavailable")
-    # An explicit route does not depend on automatic discovery or its databases.
-    with path.open(encoding="utf-8-sig") as stream:
-        header = json.loads(stream.readline()).get("payload", {})
-    row = {"thread_id": explicit, "path": str(path), "cwd": header.get("cwd"),
-           "originator": header.get("originator"), "last_user_age_min": None,
-           "last_event_age_min": None}
-    return row, "explicit"
+    return codex_target.pinned(config.settings()["codex_home"], explicit, ALIVE_MINUTES), "explicit"
 
 
 def codex_decision(explicit, explain=False):
@@ -671,31 +605,94 @@ def codex_check(codex_override: str | None = None, thread_override: str | None =
     }
 
 
-def codex_tail_records(path: Path, limit: int = 50) -> list[dict[str, Any]]:
-    with path.open("r", encoding="utf-8", errors="replace") as fh:
-        lines = fh.readlines()[-limit:]
-    out: list[dict[str, Any]] = []
-    for line in lines:
-        try:
-            obj = json.loads(line)
-            if isinstance(obj, dict):
-                out.append(obj)
-        except json.JSONDecodeError:
-            continue
-    return out
+def codex_turn(record):
+    path = Path(record["session_file"])
+    try:
+        stat = path.stat()
+    except OSError as exc:
+        raise LookupError("The original Codex transcript is unavailable.") from exc
+    if (type(record.get("offset")) is not int or stat.st_size < record["offset"]
+            or record.get("file_id") != [stat.st_dev,stat.st_ino]):
+        raise LookupError("The original Codex transcript or its saved position is unavailable.")
+    landed, reply, strict = False, None, False
+    sender = config.display(record["sender"])
+    prefix = record.get("reply_prefix") or f"[{config.display('codex')}→{sender}]"
+    incoming = record.get("wire_prefix") or f"[{sender}→{config.display('codex')}]"
+    marker = binding_marker(record["message_id"])
+    with path.open("rb") as stream:
+        stream.seek(record["offset"])
+        for line in stream:
+            try:
+                obj = json.loads(line)
+            except (UnicodeError, ValueError):
+                continue
+            payload = obj.get("payload") or {}
+            item = payload.get("item") or payload
+            role = item.get("role")
+            kind = item.get("type")
+            content = item.get("content") or []
+            body = " ".join(str(c.get("text","")) for c in content if isinstance(c,dict))
+            if role == "user" or kind in ("UserMessage","userMessage","user_message"):
+                body = body or str(item.get("message") or "")
+                ours = (marker in body and f"[msg-{record['wire_id']}]" in body
+                        and body.lstrip().startswith(incoming))
+                client = item.get("clientId") or item.get("client_id")
+                if ours and client and record.get("request_id") and client != record["request_id"]:
+                    raise LookupError("Queued message and Codex host request IDs disagree")
+                if landed and not ours:
+                    break
+                landed = ours
+            elif landed and (role == "assistant" or payload.get("type") == "agentMessage"):
+                body = body or str(payload.get("message") or "")
+                if item.get("channel") in ("analysis", "commentary"):
+                    continue
+                if re.search(rf"(?<![A-Za-z0-9_])msg-{record['wire_id']}(?![0-9a-fA-F])", body) and (not strict or body.lstrip().startswith(prefix)):
+                    reply, strict = body.strip(), body.lstrip().startswith(prefix)
+    return landed, reply, strict
 
 
-def codex_msg_landed(path: Path, wire_id: str) -> bool:
-    needle = f"msg-{wire_id}"
-    for rec in codex_tail_records(path, 60):
-        payload = rec.get("payload") or {}
-        if payload.get("role") != "user":
-            continue
-        content = payload.get("content") or []
-        joined = " ".join(c.get("text", "") for c in content if isinstance(c, dict))
-        if needle in joined:
-            return True
-    return False
+def codex_msg_landed(record):
+    return codex_turn(record)[0]
+
+
+def complete_codex_landing(record):
+    mid, wid = record["message_id"], record["wire_id"]
+    if record["expects_response"]:
+        wire_reserve.update(wid, message_id=mid, status="landed")
+    else:
+        wire_reserve.release(wid, message_id=mid, reason="one-way-delivered")
+    record.update(phase="landed", delivered=True)
+    save_delivery(outbound_state_file(),record)
+
+
+def finish_observed_codex_landing(record):
+    mid, wid = record["message_id"], record["wire_id"]
+    complete_codex_landing(record)
+    record_reply_route(wire_id=wid, message_id=mid, sender=record["sender"], receiver="codex",
+                       reply_addr=record.get("reply_addr"), trace_id=record.get("trace_id"))
+    record_trace_route(trace_id=record.get("trace_id"), member="codex", reply_addr="codex/"+record["thread_id"],
+                       message_id=mid, wire_id=wid, overwrite=record.get("explicit_target", False))
+    write_spool_event(
+        event_id="evt-codex-landed-" + sha256_text(mid)[:48], message_id=mid, wire_id=wid,
+        sender=record["sender"], receiver="codex", status="landed", channel="codex-queue",
+        trace_id=record.get("trace_id"), audience=record["audience"], reply_to=record.get("reply_to"),
+        visited=list(dict.fromkeys([*record.get("visited", [record["sender"]]), "codex"])),
+        ttl=max(0, record.get("send_ttl", record.get("ttl", 1))-1), hop=record.get("hop", 1),
+        attempt=record.get("attempt", 0), expects_response=record["expects_response"],
+        content_kind=record.get("content_kind", "chat"), body_preview=record.get("body_preview"),
+        body_sha256=record["body_sha256"], body_path=record.get("body_path"),
+        evidence={"thread_id":record["thread_id"], "exit_code":0},
+    )
+    mark_processed("codex", mid, {"wire_id":wid, "thread_id":record["thread_id"]})
+
+
+def reconcile_codex(record, as_json):
+    landed = codex_msg_landed(record)
+    if landed:
+        finish_observed_codex_landing(record)
+    emit({"status":"delivered" if landed else record["phase"],"message_id":record["message_id"],
+          "wire_id":record["wire_id"],"thread_id":record["thread_id"],"delivered":landed,"reconciled":True},as_json)
+    return 0 if landed else 2
 
 
 def send_codex(
@@ -726,21 +723,49 @@ def send_codex(
         cmd = [str(exe), "queue"]
         if use_resume:
             cmd.append("--resume")
+        wire += " " + binding_marker(message_id)
+        stat = session_path.stat()
+        record = {"target":"codex","message_id":message_id,"wire_id":wire_id,"sender":sender,
+                  "phase":"pending_verify","thread_id":thread_id,"session_file":str(session_path),
+                  "offset":stat.st_size,"file_id":[stat.st_dev,stat.st_ino], "sent_at_epoch":started,
+                  "body_sha256":body_sha,"body_path":effective_body_path,"trace_id":trace_id,
+                  "reply_addr":sender_reply_addr,"audience":audience,"visited":visited,"reply_to":args.reply_to,
+                  "hop":args.hop,"ttl":args.ttl,"attempt":args.attempt,"expects_response":expects_response,
+                  "content_kind":args.content_kind}
+        record.update(wire_prefix=f"[{config.display(sender)}→{config.display('codex')}]",
+                      reply_prefix=f"[{config.display('codex')}→{config.display(sender)}]",
+                      body_preview=text[:500], send_ttl=args.ttl, explicit_target=bool(args.thread or args.target_addr))
+        save_delivery(outbound_state_file(),record)
         cmd.extend(["--thread", thread_id, "--message", wire])
-        proc = subprocess.run(
-            cmd,
-            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
+        try:
+            proc = subprocess.run(
+                cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except FileNotFoundError:
+            record["phase"] = "failed"
+            save_delivery(outbound_state_file(), record)
+            raise
         if proc.returncode != 0:
             hint = (
                 "（0xC0000142 STATUS_DLL_INIT_FAILED：请勿使用 venv Scripts\\python.exe，改用系统主解释器 python -B）"
-                if proc.returncode == 3221225794 else ""
+                if (proc.returncode & 0xffffffff) == 0xc0000142 else ""
             )
+            if (proc.returncode & 0xffffffff) == 0xc0000142:
+                record["phase"] = "failed"  # Windows could not initialize the process.
+                save_delivery(outbound_state_file(), record)
             raise RuntimeError(f"codex queue 失败（退出码 {proc.returncode}）{hint}：{(proc.stderr or proc.stdout).strip()}")
         queued_out = (proc.stdout or "").strip()
+        host_id = codex_target.queue_receipt(queued_out,thread_id)
+        if host_id:
+            record["request_id"] = host_id
+        record["phase"] = "accepted"
+        save_delivery(outbound_state_file(),record)
         queue_warning = (proc.stderr or "").strip() or None
     except (LookupError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
+        if "record" in locals() and record["phase"] != "failed" and load_state().get(message_id):
+            emit({"status":"pending_verify","message_id":message_id,"wire_id":wire_id,"delivered":False,"error":str(exc)},args.json)
+            return 2
         wire_reserve.release(wire_id, message_id=message_id, reason="failed")
         ev, _ = write_spool_event(
             message_id=message_id, wire_id=wire_id, sender=sender, receiver="codex",
@@ -771,17 +796,16 @@ def send_codex(
     deadline = time.time() + max(1, args.confirm_seconds)
     while time.time() < deadline:
         time.sleep(1.0)
-        if codex_msg_landed(session_path, wire_id):
+        if codex_msg_landed(record):
             landed = True
             break
 
     if landed:
         spool_status = "landed"
         cli_status = "delivered"
-        wire_reserve.update(wire_id, message_id=message_id, status="landed")
+        complete_codex_landing(record)
         next_ttl = max(0, args.ttl - 1)
         next_visited = list(dict.fromkeys([*visited, "codex"]))
-        mark_processed("codex", message_id, {"wire_id": wire_id, "thread_id": thread_id})
         exit_code = 0
     else:
         spool_status = "accepted"
@@ -809,35 +833,8 @@ def send_codex(
             overwrite=bool(args.thread or args.target_addr),
         )
 
-    record = {
-        "target": "codex",
-        "sender": sender,
-        "message_id": message_id,
-        "msg_id": wire_id,
-        "wire_id": wire_id,
-        "trace_id": trace_id,
-        "reply_to": args.reply_to,
-        "reply_addr": sender_reply_addr,
-        "route_source": route_source,
-        "audience": audience,
-        "visited": next_visited,
-        "hop": args.hop,
-        "ttl": next_ttl,
-        "attempt": args.attempt,
-        "expects_response": expects_response,
-        "content_kind": args.content_kind,
-        "body_path": effective_body_path,
-        "body_sha256": body_sha,
-        "thread_id": thread_id,
-        "session_file": str(session_path),
-        "sent_at": now_iso(),
-        "sent_at_epoch": started,
-        "delivered": landed,
-    }
-    st = {}
-    st[wire_id] = record
-    st[message_id] = record
-    save_state(st)
+    record.update(visited=next_visited, ttl=next_ttl, delivered=landed)
+    save_delivery(outbound_state_file(),record)
 
     spool_evidence: dict[str, Any] = {
         "thread_id": thread_id,
@@ -851,6 +848,7 @@ def send_codex(
 
     ev, _ = write_spool_event(
         message_id=message_id, wire_id=wire_id, sender=sender, receiver="codex",
+        event_id="evt-codex-landed-" + sha256_text(message_id)[:48] if landed else None,
         status=spool_status, channel="codex-queue", attempt=args.attempt,
         trace_id=trace_id, reply_to=args.reply_to, audience=audience,
         visited=next_visited, hop=args.hop, ttl=next_ttl,
@@ -858,6 +856,9 @@ def send_codex(
         body_preview=text, body_path=effective_body_path, body_sha256=body_sha,
         evidence=spool_evidence,
     )
+
+    if landed:
+        mark_processed("codex",message_id,{"wire_id":wire_id,"thread_id":thread_id})
 
     result = {
         "status": cli_status,
@@ -890,67 +891,15 @@ def send_codex(
     return exit_code
 
 
-def _scan_codex_reply(path: Path, wire_id: str, sender: str, sent_epoch: float) -> tuple[bool, str | None, bool]:
-    needle = f"msg-{wire_id}"
-    expected_prefix = f"[{config.display('codex')}→{config.display(sender)}]"
-    landed = False
-    strict_hits: list[str] = []
-    loose_hits: list[str] = []
-    with path.open("r", encoding="utf-8", errors="replace") as fh:
-        for line in fh:
-            if needle not in line and '"assistant"' not in line and '"agentMessage"' not in line:
-                continue
-            try:
-                obj = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            payload = obj.get("payload") or {}
-            role = payload.get("role")
-            ptype = payload.get("type")
-            if role == "user":
-                content = payload.get("content") or []
-                joined = " ".join(c.get("text", "") for c in content if isinstance(c, dict))
-                if needle in joined:
-                    landed = True
-                continue
-            ep = ts_epoch(obj.get("timestamp"))
-            if ep is not None and ep < sent_epoch - 5:
-                continue
-            text = ""
-            if ptype == "message" and role == "assistant":
-                content = payload.get("content") or []
-                text = " ".join(
-                    c.get("text", "") for c in content
-                    if isinstance(c, dict) and c.get("type") in ("output_text", "text")
-                ).strip()
-            elif ptype == "agentMessage":
-                text = str(payload.get("message") or "").strip()
-            if text and needle in text:
-                if text.lstrip().startswith(expected_prefix):
-                    strict_hits.append(text)
-                else:
-                    loose_hits.append(text)
-    if strict_hits:
-        return landed, strict_hits[-1], True
-    if loose_hits:
-        return landed, loose_hits[-1], False
-    return landed, None, False
-
-
 def answer_codex(rec: dict[str, Any], wait: int, loose: bool, output: Path | None, as_json: bool) -> int:
     thread_id = rec.get("thread_id")
-    path = Path(rec["session_file"]) if rec.get("session_file") else (codex_session_file(thread_id) if thread_id else None)
-    if path is None or not path.is_file():
-        raise LookupError(f"找不到codex会话文件：{thread_id}")
-    wire_id = str(rec.get("wire_id") or rec.get("msg_id"))
-    message_id = rec.get("message_id") or f"mid-legacy-{wire_id}"
-    sender = str(rec.get("sender") or self_name())
-    sent_epoch = float(rec.get("sent_at_epoch") or 0.0)
-
+    if not rec.get("file_id") or not thread_id:
+        raise LookupError("No verified Codex session and cursor for this historical delivery.")
+    wire_id, message_id, sender = rec["wire_id"], rec["message_id"], rec["sender"]
     deadline = time.time() + max(0, min(MAX_POLL_WAIT, wait))
     landed, reply, prefix_ok = False, None, False
     while True:
-        landed, candidate, prefix_ok = _scan_codex_reply(path, wire_id, sender, sent_epoch)
+        landed, candidate, prefix_ok = codex_turn(rec)
         if candidate and (prefix_ok or loose):
             reply = candidate
             break
@@ -959,10 +908,14 @@ def answer_codex(rec: dict[str, Any], wait: int, loose: bool, output: Path | Non
         time.sleep(2.0)
 
     status = "answered" if reply else ("pending" if landed else "not-landed")
-    if reply:
-        wire_reserve.update(wire_id, message_id=rec.get("message_id"), status="answered")
+    if landed and not is_processed("codex", message_id):
+        finish_observed_codex_landing(rec)
+    if reply and rec.get("phase") != "answered":
+        if rec["expects_response"]:
+            wire_reserve.update(wire_id, message_id=message_id, status="answered")
         write_spool_event(
             message_id=message_id, wire_id=wire_id, sender=sender, receiver="codex",
+            event_id="evt-codex-answered-" + sha256_text(message_id)[:48],
             status="answered", channel="codex-queue", attempt=rec.get("attempt", 0),
             trace_id=rec.get("trace_id"), reply_to=rec.get("reply_to"),
             audience=rec.get("audience"), visited=rec.get("visited"),
@@ -973,6 +926,9 @@ def answer_codex(rec: dict[str, Any], wait: int, loose: bool, output: Path | Non
             body_sha256=sha256_text(reply),
             evidence={"thread_id": thread_id, "msg_id_echoed": True, "exit_code": 0},
         )
+
+        rec["phase"] = "answered"
+        save_delivery(outbound_state_file(),rec)
 
     result = {
         "to": "codex",
@@ -1131,7 +1087,17 @@ def send_with_resources(args, resources) -> int:
             allow_loop=args.allow_loop,
         )
         lock_message(resources, target, message_id)
+        route_index()
+        records = load_state()
         prev = is_processed(target, message_id)
+        known = records.get(message_id)
+        if known and known.get("target") == "codex" and known.get("phase") in ("accepted","pending_verify","landed") and not prev:
+            if (target != "codex" or known.get("sender") != sender or known.get("body_sha256") != body_sha
+                    or (args.thread and known["thread_id"] != args.thread)
+                    or (args.target_addr and "codex/" + known["thread_id"] != args.target_addr)
+                    or (trace_id and known.get("trace_id") != trace_id)):
+                raise LookupError("Message ID belongs to a different delivery")
+            return reconcile_codex(known, args.json)
         if prev is not None:
             raise GuardRejectionError(f"重复消息拦截：message_id={message_id} 已于 {prev.get('processed_at')} 处理")
     except GuardRejectionError as exc:
@@ -1240,13 +1206,13 @@ def send_with_resources(args, resources) -> int:
 
 def cmd_answer(args) -> int:
     st = load_state()
-    key = (args.message_id or args.msg_id or "").strip()
-    rec = st.get(key.lower()) or st.get(key)
-    if not rec:
-        raise LookupError(f"在 {outbound_state_file()} 中找不到 {key} 的发送记录")
+    rec = select_delivery(st, message_id=args.message_id, wire_id=args.msg_id)
     if rec.get("target") == "dsh":
         return answer_dsh(rec, args.wait, args.token, args.output, args.json)
-    return answer_codex(rec, args.wait, args.loose, args.output, args.json)
+    with ExitStack() as resources:
+        lock_message(resources,"codex",rec["message_id"])
+        rec = select_delivery(load_state(),message_id=rec["message_id"])
+        return answer_codex(rec, args.wait, args.loose, args.output, args.json)
 
 
 def cmd_codex_threads(args) -> int:
@@ -1347,7 +1313,7 @@ def main() -> int:
     }
     try:
         return handlers[args.cmd](args)
-    except LookupError as exc:
+    except (LookupError,wire_reserve.ReservationConflictError) as exc:
         emit({"status": "error", "error": str(exc)}, True)
         return 4
     except (RuntimeError, OSError, ValueError, sqlite3.Error, subprocess.TimeoutExpired) as exc:

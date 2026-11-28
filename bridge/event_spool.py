@@ -186,36 +186,118 @@ def lock_message(stack, receiver, message_id):
         raise GuardRejectionError("Message is already in progress") from exc
 
 
-def is_processed(receiver: str, message_id: str) -> dict[str, Any] | None:
-    p = processed_ids_file()
-    if not p.is_file():
-        return None
+def read_index(path, default):
     try:
-        data = json.loads(p.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        return default
     except (OSError, ValueError) as exc:
-        raise GuardRejectionError("Unreadable processed message index") from exc
-    if not isinstance(data,dict) or not isinstance(data.get("by_receiver"),dict):
-        raise GuardRejectionError("Invalid processed message index")
-    bucket = data["by_receiver"].get(receiver,{})
-    if not isinstance(bucket,dict):
-        raise GuardRejectionError("Invalid receiver index")
-    rec = bucket.get(message_id)
-    return dict(rec) if isinstance(rec, dict) else None
+        raise LookupError(f"Cannot read {path}. Restore a valid index before retrying.") from exc
+    if not isinstance(data, dict):
+        raise LookupError(f"Invalid index in {path}. Restore a valid copy.")
+    return data
+
+
+def delivery_index(path):
+    records = read_index(path, {})
+    canonical = {}
+    for key, rec in records.items():
+        if not isinstance(rec, dict) or not isinstance(rec.get("message_id"), str) or not rec["message_id"]:
+            raise LookupError(f"Invalid delivery in {path}. Restore the index before sending.")
+        if not isinstance(rec.get("wire_id"), str) or not re.fullmatch("[0-9a-f]{4}", rec["wire_id"]):
+            raise LookupError(f"Invalid wire ID in {path}. Restore the index before sending.")
+        if key not in (rec["message_id"], rec["wire_id"]):
+            raise LookupError(f"Invalid delivery alias in {path}. Restore the index.")
+        for field in ("sender", "session_id", "thread_id", "url", "request_id", "session_file"):
+            if rec.get(field) is not None and not isinstance(rec[field], str):
+                raise LookupError(f"Invalid {field} in {path}. Restore the index.")
+        if rec.get("phase") is not None and rec["phase"] not in ("pending_verify","accepted","landed","answered","failed"):
+            raise LookupError(f"Invalid delivery phase in {path}. Restore the index.")
+        for field in ("audience","visited"):
+            if field in rec and (not isinstance(rec[field],list) or any(not isinstance(x,str) for x in rec[field])):
+                raise LookupError(f"Invalid {field} in {path}. Restore the index.")
+        if "expects_response" in rec and type(rec["expects_response"]) is not bool:
+            raise LookupError(f"Invalid response flag in {path}. Restore the index.")
+        if "phase" in rec:
+            target = rec.get("target","antigravity")
+            required = ("thread_id","session_file") if target == "codex" else ("conversation_id","target_addr")
+            if (not all(isinstance(rec.get(f),str) and rec[f] for f in (*required,"sender","body_sha256"))
+                    or "offset" not in rec or "expects_response" not in rec or "audience" not in rec):
+                raise LookupError(f"Incomplete delivery binding in {path}. Restore the index.")
+        if "offset" in rec and type(rec["offset"]) is not int:
+            raise LookupError(f"Invalid transcript offset in {path}. Restore the index.")
+        mid = rec["message_id"]
+        if mid in canonical and canonical[mid] != rec:
+            raise LookupError(f"Conflicting aliases for a delivery in {path}. Restore the index.")
+        canonical[mid] = rec
+    return canonical
+
+
+def save_delivery(path, rec):
+    with file_lock(path.with_suffix(".lock")):
+        records = delivery_index(path)
+        records[rec["message_id"]] = rec
+        atomic_write_json(path, records)
+
+
+def select_delivery(records, *, message_id=None, wire_id=None, request_id=None):
+    if not any((message_id, wire_id, request_id)):
+        raise LookupError("Supply the logical message ID or a uniquely bound request or wire ID.")
+    matches = [rec for rec in records.values()
+               if (not message_id or rec["message_id"] == message_id)
+               and (not wire_id or rec["wire_id"] == wire_id.lower())
+               and (not request_id or rec.get("request_id") == request_id)]
+    if len(matches) != 1:
+        raise LookupError("No unique delivery binding. Supply the full logical message ID.")
+    return matches[0]
+
+
+def processed_index():
+    path = processed_ids_file()
+    try:
+        data = read_index(path, {"version":1, "by_receiver":{}})
+        buckets = data.get("by_receiver")
+        if not isinstance(buckets, dict):
+            raise ValueError("invalid receiver table")
+        for receiver, records in buckets.items():
+            if receiver not in config.MEMBERS or not isinstance(records, dict):
+                raise ValueError("invalid member")
+            for mid, rec in records.items():
+                if (not isinstance(rec,dict) or rec.get("message_id") != mid
+                        or rec.get("receiver") != receiver or not isinstance(rec.get("processed_at"), str)):
+                    raise ValueError("invalid processed entry")
+        return data
+    except (LookupError, ValueError) as exc:
+        raise GuardRejectionError(f"Repair the processed index {path} before retrying: {exc}") from exc
+
+
+def is_processed(receiver, message_id):
+    return processed_index()["by_receiver"].get(receiver, {}).get(message_id)
+
+
+def store_payload(text):
+    data = (text.strip() + "\n").encode("utf-8")
+    digest = hashlib.sha256(data).hexdigest()
+    directory = state_dir() / "payloads"
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / f"{digest}-{secrets.token_hex(8)}.md"
+    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0), 0o600)
+    with os.fdopen(fd, "wb") as stream:
+        stream.write(data)
+        stream.flush()
+        os.fsync(stream.fileno())
+    return path, digest.upper()
+
+
+def binding_marker(message_id):
+    return "[delivery-" + hashlib.sha256(message_id.encode()).hexdigest() + "]"
 
 
 def mark_processed(receiver: str, message_id: str, meta: dict[str, Any] | None = None) -> dict[str, Any]:
     """原子持久化已受理/已处理的 message_id（仅成功落地/处理后写入，绝不以 wire_id 去重）。"""
     p = processed_ids_file()
     with file_lock(processed_ids_lock()):
-        data: dict[str, Any] = {"version": 1, "by_receiver": {}}
-        if p.is_file():
-            try:
-                loaded = json.loads(p.read_text(encoding="utf-8"))
-                if not isinstance(loaded,dict):
-                    raise ValueError("Invalid index root")
-                data = loaded
-            except (OSError, ValueError) as exc:
-                raise LookupError("Cannot update unreadable bridge index") from exc
+        data = processed_index()
         by_recv = data.setdefault("by_receiver", {})
         bucket = by_recv.setdefault(receiver, {})
         record = {
@@ -384,6 +466,32 @@ def _merge_wire_slot(bucket: dict[str, Any], key: str, entry: dict[str, Any]) ->
     bucket[key] = entry
 
 
+def route_index():
+    path = reply_routes_file()
+    data = read_index(path, {"version":2,"by_wire":{},"by_trace":{}})
+    if not any(key in data for key in ("by_message","by_wire","by_wire_trace","by_wire_scoped","by_trace")):
+        raise LookupError(f"Missing routing tables in {path}. Restore the index.")
+    for field in ("by_message","by_wire","by_wire_trace","by_wire_scoped","by_trace"):
+        slots = data.get(field, {})
+        if not isinstance(slots,dict):
+            raise LookupError(f"Invalid routing table {field} in {path}. Restore the index.")
+        for rec in slots.values():
+            if not isinstance(rec,dict):
+                raise LookupError(f"Invalid route entry in {path}. Restore the index.")
+            if "ambiguous" in rec and type(rec["ambiguous"]) is not bool:
+                raise LookupError(f"Invalid ambiguity flag in {path}. Restore the index.")
+            if rec.get("ambiguous") is True:
+                candidates = rec.get("candidates")
+                if isinstance(candidates,list) and len(candidates) >= 2 and all(isinstance(v,str) and parse_reply_addr(v) for v in candidates):
+                    continue
+                raise LookupError(f"Invalid ambiguous route candidates in {path}. Restore the index.")
+            addr = rec.get("reply_addr")
+            parsed = parse_reply_addr(addr) if isinstance(addr,str) else None
+            if not parsed or ("parsed" in rec and rec["parsed"] != parsed):
+                raise LookupError(f"Invalid route address in {path}. Restore the index.")
+    return data
+
+
 def record_reply_route(
     *,
     wire_id: str | None,
@@ -399,22 +507,7 @@ def record_reply_route(
         return None
     p = reply_routes_file()
     with file_lock(reply_routes_lock()):
-        data: dict[str, Any] = {
-            "version": 2,
-            "by_message": {},
-            "by_wire_trace": {},
-            "by_wire_scoped": {},
-            "by_wire": {},
-            "by_trace": {},
-        }
-        if p.is_file():
-            try:
-                loaded = json.loads(p.read_text(encoding="utf-8-sig"))
-                if not isinstance(loaded,dict):
-                    raise ValueError("Invalid index root")
-                data = loaded
-            except (OSError, ValueError) as exc:
-                raise LookupError("Cannot update unreadable bridge index") from exc
+        data = route_index()
         data["version"] = 2
         by_message = data.setdefault("by_message", {})
         by_wire_trace = data.setdefault("by_wire_trace", {})
@@ -469,15 +562,7 @@ def record_trace_route(
         return None
     p = reply_routes_file()
     with file_lock(reply_routes_lock()):
-        data: dict[str, Any] = {"version": 1, "by_wire": {}, "by_trace": {}}
-        if p.is_file():
-            try:
-                loaded = json.loads(p.read_text(encoding="utf-8-sig"))
-                if not isinstance(loaded,dict):
-                    raise ValueError("Invalid index root")
-                data = loaded
-            except (OSError, ValueError) as exc:
-                raise LookupError("Cannot update unreadable bridge index") from exc
+        data = route_index()
         by_trace = data.setdefault("by_trace", {})
         key = f"{trace_id}::{member}"
         if not overwrite and key in by_trace:
@@ -498,6 +583,53 @@ def record_trace_route(
                 by_trace.pop(old_k, None)
         atomic_write_json(p, data)
         return entry
+
+
+def published_dsh_url(expected=None):
+    path = config.settings()["dsh_bridge_dir"] / "bridge.url"
+    try:
+        url = config.loopback(path.read_text(encoding="utf-8-sig").strip())
+    except (OSError, ValueError) as exc:
+        raise LookupError("Cannot verify the published DSH endpoint. Reopen the DSH plugin.") from exc
+    if expected and expected != url:
+        raise LookupError("The DSH endpoint has changed. The previous request cannot be attributed.")
+    return url
+
+
+def settle_dsh_reservation(record, response):
+    from bridge import wire_reserve
+    status = response.get("status")
+    if status not in ("answered","no-assistant-text","pending"):
+        return
+    mid, wid = record["message_id"], record["wire_id"]
+    if response.get("request_echo_seen") is True and record.get("expects_response") is False:
+        wire_reserve.release(wid,message_id=mid,reason="one-way-delivered")
+    else:
+        phase = "answered" if status != "pending" else ("landed" if response.get("request_echo_seen") else "pending")
+        wire_reserve.update(wid,message_id=mid,status=phase,request_id=record["request_id"])
+
+
+def bound_dsh_answer(record, token, wait):
+    expected = record.get("url")
+    rid, sid, cursor = (record.get(k) for k in ("request_id", "session_id", "cursor"))
+    if not all(isinstance(v, str) and v for v in (expected, rid, sid)) or type(cursor) is not int or cursor < 0:
+        raise LookupError("This request lacks a verified endpoint, session or host cursor.")
+    end = time.monotonic() + max(0, min(wait, 600))
+    while True:
+        url = published_dsh_url(expected)
+        query = urllib.parse.urlencode({"requestId": rid})
+        req = urllib.request.Request(url.removesuffix("/call") + "/answer?" + query,
+                                     headers={"x-tri-bridge-token": token})
+        with config.open_local(req, timeout=15) as response:
+            data = json.load(response)
+        if (not isinstance(data, dict) or data.get("requestId") != rid or data.get("sessionId") != sid
+                or data.get("msg_id") != record["wire_id"] or data.get("cursorBefore") != cursor):
+            raise LookupError("DSH could not confirm the original request, session and cursor.")
+        if data.get("status") in ("answered","no-assistant-text") and data.get("request_echo_seen") is not True:
+            raise LookupError("DSH could not confirm the original request echo.")
+        if data.get("status") != "pending" or time.monotonic() >= end:
+            return data
+        time.sleep(min(2, max(0, end - time.monotonic())))
 
 
 def probe_dsh_port_url(port: int | None, token: str = "", timeout: float = 3.0) -> str | None:
@@ -572,16 +704,7 @@ def lookup_reply_route(
                 "为防回信误投默认窗口，请核实来信地址后显式传 --target-addr / --to / --session-id / --thread"
             )
         return None, None
-    try:
-        data = json.loads(p.read_text(encoding="utf-8-sig"))
-        if not isinstance(data, dict):
-            raise ValueError("根节点不是 JSON 对象")
-    except (OSError, json.JSONDecodeError, ValueError) as exc:
-        if reply_to or trace_id:
-            raise LookupError(
-                f"reply_routes.json 无法读取或已损坏（{exc}）；为防回信/续聊误投默认窗口，请修复路由表或显式指定目标窗口"
-            ) from exc
-        return None, None
+    data = route_index()
 
     trace_hint = ""
     if trace_id:

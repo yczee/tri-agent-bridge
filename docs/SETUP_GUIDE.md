@@ -1,4 +1,4 @@
-# 详细安装与配置指南（Setup Guide）
+# DSH、Antigravity、Codex Desktop三代理桥 · 详细安装与配置指南（Setup Guide）
 
 本文档手把手带你从零完成 **Antigravity + Codex Desktop + DeepSeek Harness（DSH）** 三端联通与只读 Sidecar 面板部署。整个过程不安装第三方 Python/Node 包，不修改系统环境变量。
 
@@ -75,14 +75,18 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install.ps1 `
 
 1. 打开 **Antigravity Desktop**；
 2. 进入左侧或设置中的 **Customizations / Plugins** 页面；
-3. 找到 **Tri-agent messages · 三端会话** 并打开开关（**不要手改 Antigravity 内部 `config.json`**）；
+3. 找到 **DSH、Antigravity、Codex Desktop三代理桥**（`tri-chat-panel`）并打开开关（**不要手改 Antigravity 内部 `config.json`**）；
 4. 切到右侧辅助栏（Auxiliary Pane），即可看到只读消息面板，自动同步亮/暗主题。
 
 > 若想卸载面板，在插件页面关闭后执行 `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install.ps1 -Uninstall` 即可。
 
 ---
 
-仓库移动后，从新目录用原安装参数再运行一次，以更新面板入口。想在浏览器单独检查面板，可从仓库运行 `node sidecar/main.mjs --serve`，打开 `http://127.0.0.1:<port>/`（用输出的 `port` 替换），用 Ctrl+C 关闭预览。
+仓库移动后，从新目录用原安装参数再运行一次，以更新面板入口。若升级/安装中途中断，以原目标目录与相同面板选项重跑即可自动识别同笔事务并安全恢复；已有未登记归属的旧插件会被保留，请先移至空白目标或确认清理后再安装。
+
+想在浏览器单独查看**真实数据面板**，可从仓库运行 `node sidecar/main.mjs --serve`，复制标准输出 JSON 中带一次性随机令牌的 `url`（含 `?token=...`）在浏览器打开（重启后会生成新令牌；调用 API 可用 `x-sidecar-token` 请求头；缺少或错误令牌返回 HTTP `401`），按 Ctrl+C 关闭预览。操作者令牌可切换全部成员视角（`viewer` 属于 `audience` 显示筛选）；无令牌公开体验仅限合成数据的 `node sidecar/main.mjs --demo`。
+
+配置文件优先级依次为：**显式 `--config` > `TRI_BRIDGE_CONFIG` > Sidecar 清单的 `--host-config` > 默认 `%USERPROFILE%\.tri-agent-bridge\tri-bridge.json`**；配置文件选中后，其中的相对目录路径（含目录覆盖项）统一按配置文件所在目录解析。
 
 <a id="dsh-setup"></a>
 
@@ -102,7 +106,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install.ps1 `
    http://127.0.0.1:<随机本地端口>/tri-bridge/call
    ```
 
-自定义路由时，在 `tri-bridge.json` 修改 `dsh.route_path`（例如 `/team/local`），再运行安装脚本并在 DSH 重新导入或重载生成的插件。确认 `bridge.url` 结尾变为 `/team/local/call`。手工改动生成目录中的插件源码会在下一次安装时被刷新。
+自定义路由时，在 `tri-bridge.json` 修改 `dsh.route_path`（例如 `/team/local`），再运行安装脚本并在 DSH 重新导入或重载生成的插件。确认 `bridge.url` 结尾变为 `/team/local/call`。安装器会逐文件校验 DSH 插件归属与 SHA256，保留用户外部修改而不盲目覆写；部署前请确认 DSH 宿主自身仅监听本机回环（`127.0.0.1` / `localhost`）。
 
 > **适配边界说明**：
 > - DSH 插件内部通过宿主文档接口 `ctx.agents.get(sessionId).followup` 投递消息并标记自有来源 `dsh-tri-bridge`，仅投递给活跃 Agent 会话。

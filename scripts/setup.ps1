@@ -16,6 +16,7 @@ function Get-BridgeFullPath([string]$Value) {
     if ($Value -match '^~([\\/]|$)') {
         $Value = Join-Path $env:USERPROFILE $Value.Substring(1).TrimStart('/','\')
     }
+    if ($configFile -and ![IO.Path]::IsPathRooted($Value)) { $Value = Join-Path (Split-Path -Parent $configFile) $Value }
     return [IO.Path]::GetFullPath($Value)
 }
 function Find-BridgePython {
@@ -83,7 +84,7 @@ try {
     if ($Uninstall) {
         & (Join-Path $PSScriptRoot 'install.ps1') -Uninstall -DryRun:$DryRun
     } else {
-        Write-Host '三端会话桥 · 安装向导'
+        Write-Host 'DSH、Antigravity、Codex Desktop三代理桥 · 安装向导'
         $python = Find-BridgePython
         $node = Find-BridgeNode
         Write-Host "Python  $python"

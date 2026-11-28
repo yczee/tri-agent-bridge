@@ -84,6 +84,26 @@ class ManagementTests(unittest.TestCase):
         self.assertTrue(diag["policy_error"])
         self.assertIsNone(diag["members"]["dsh"]["inbound"])
 
+    def test_generated_command_parses_exact_paths_in_both_shells(self):
+        self.policy_fixture()
+        folder=self.base/"team O'Brien’s ‘files’"
+        result=self.cli("prompts","--out-dir",self.prompt_dir,"--repo-dir",folder)
+        self.assertEqual(len(result["files"]),3)
+        prompt=(self.prompt_dir/"codex.md").read_text(encoding="utf8")
+        cmd=next(line for line in prompt.splitlines() if line.startswith("& "))
+        parser = """$e=$null;$t=$null
+$ast=[System.Management.Automation.Language.Parser]::ParseInput($env:TEST_PROMPT,[ref]$t,[ref]$e)
+if($e.Count -ne 0){exit 1}
+$argsFound=$ast.EndBlock.Statements[0].PipelineElements[0].CommandElements
+if ($argsFound.Count -ne 6 -or $argsFound[2].Value -cne $env:TEST_EXPECTED){exit 2}
+"""
+        for host in ("powershell","pwsh"):
+            if not shutil.which(host):
+                if os.environ.get("TRI_REQUIRE_BOTH_PS")=="1": self.fail("Missing "+host)
+                continue
+            self.run_cmd([host,"-NoProfile","-Command",parser],env={**self.env,"TEST_PROMPT":cmd,
+                         "TEST_EXPECTED":str(folder/"bridge/cli_manage.py")})
+
     def test_prompts_module_and_existing_agent_file(self):
         self.policy_fixture()
         self.prompt_dir.mkdir()
@@ -141,6 +161,8 @@ class ManagementTests(unittest.TestCase):
         script = self.repo / "scripts/setup.ps1"
         for shell in ["powershell","pwsh"]:
             if not shutil.which(shell):
+                if os.environ.get("TRI_REQUIRE_BOTH_PS") == "1":
+                    self.fail(f"Required PowerShell host is missing: {shell}")
                 continue
             with self.subTest(shell=shell):
                 args = [shell,"-NoProfile","-ExecutionPolicy","Bypass","-File",script,"-SkipDoctor"]

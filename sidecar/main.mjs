@@ -1,8 +1,10 @@
 import { createServer as createLock } from 'node:net';
-import { createHash, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
 import {
   closeSync,
+  fstatSync,
+  readSync,
   copyFileSync,
   existsSync,
   fsyncSync,
@@ -24,7 +26,7 @@ import { fileURLToPath } from 'node:url';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const env = process.env;
-const expand = (p) => resolve(String(p).replace(/^~(?=[/\\\\]|$)/, () => homedir()));
+const expand = (p, base = process.cwd()) => resolve(base, String(p).replace(/^~(?=[/\\]|$)/, () => homedir()));
 const demo = process.argv.includes('--demo');
 const portIndex = process.argv.indexOf('--port');
 let demoPort = 0;
@@ -41,22 +43,27 @@ function cleanDemo() {
   demoCleaned = true;
 }
 if (demo) process.once('exit', cleanDemo);
-const configIndex = process.argv.indexOf('--config');
-const manifestConfig = configIndex < 0 ? undefined : process.argv[configIndex+1];
-if (!demo && configIndex >= 0 && !manifestConfig) throw Error('--config needs a configuration file path');
-const configFile = expand(env.TRI_BRIDGE_CONFIG || manifestConfig || '~/.tri-agent-bridge/tri-bridge.json');
-const config = !demo && (existsSync(configFile) || env.TRI_BRIDGE_CONFIG || manifestConfig)
-  ? JSON.parse(readFileSync(configFile, 'utf8').replace(/^\uFEFF/, '')) : {};
+function option(name) {
+  const index = process.argv.indexOf(name);
+  if (index < 0) return undefined;
+  const value = process.argv[index+1];
+  if (!value || value.startsWith('--')) throw Error(name + ' needs a configuration file path');
+  return value;
+}
+const selectedConfig = option('--config') || env.TRI_BRIDGE_CONFIG || option('--host-config');
+const configFile = expand(selectedConfig || '~/.tri-agent-bridge/tri-bridge.json');
+const config = !demo && (existsSync(configFile) || selectedConfig)
+  ? JSON.parse(readFileSync(configFile,'utf8').replace(/^\uFEFF/, '')) : {};
 const members = {antigravity: 'Antigravity', codex: 'Codex', dsh: 'DSH'};
 for (const key of Object.keys(members)) members[key] = config.members?.[key] || members[key];
-const STATE_DIR = demo ? join(demoDir, 'state') : expand(env.TRI_BRIDGE_STATE_DIR || config.state_dir || '~/.tri-agent-bridge/state');
+const STATE_DIR = demo ? join(demoDir, 'state') : expand(env.TRI_BRIDGE_STATE_DIR || config.state_dir || '~/.tri-agent-bridge/state', dirname(configFile));
 const SPOOL_DIR = join(STATE_DIR, 'spool');
 const SPOOL_DONE_DIR = join(STATE_DIR, 'spool_done');
 const EVENTS_FILE = join(STATE_DIR, 'events.jsonl');
 const POLICY_FILE = join(STATE_DIR, 'routing_policy.json');
 const RESERVE_FILE = join(STATE_DIR, 'wire_reserve.json');
 const SELF_NAME_FILE = join(STATE_DIR, 'self_name.txt');
-const LEGACY_DSH_LOG = join(demo ? demoDir : expand(env.TRI_BRIDGE_DSH_DIR || config.dsh_bridge_dir || '~/.tri-agent-bridge/dsh'), 'bridge.log.jsonl');
+const LEGACY_DSH_LOG = join(demo ? demoDir : expand(env.TRI_BRIDGE_DSH_DIR || config.dsh_bridge_dir || '~/.tri-agent-bridge/dsh', dirname(configFile)), 'bridge.log.jsonl');
 
 
 const EVENT_ID_RE = /^evt-[A-Za-z0-9_-]{6,80}$/;
@@ -109,24 +116,73 @@ function normalizeAudience(ev) {
   return ev.audience === undefined ? [...new Set([ev.sender, ev.receiver])] : [];
 }
 
-function loadExistingEvents() {
+let ledgerIdentity = '', offset = 0, previousMtime = 0, orderDirty = true;
+let boundary = Buffer.alloc(0);
+let ordered = [];
+const viewCache = new Map();
+const traceCache = new Map();
+function invalidateViews() {
+  orderDirty = true;
+  viewCache.clear();
+  traceCache.clear();
+}
+function remember(record) {
+  if (!isValidEvent(record) || seenEventIds.has(record.event_id)) return;
+  seenEventIds.add(record.event_id);
+  allEvents.push(record);
+  invalidateViews();
+}
+function resetLedger() {
+  offset = 0;
+  boundary = Buffer.alloc(0);
   seenEventIds.clear();
   allEvents.length = 0;
-  if (!existsSync(EVENTS_FILE)) return;
-  const raw = readFileSync(EVENTS_FILE, 'utf-8');
-  for (const line of raw.split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    try {
-      const obj = JSON.parse(trimmed);
-      if (isValidEvent(obj) && !seenEventIds.has(obj.event_id)) {
-        seenEventIds.add(obj.event_id);
-        allEvents.push(obj);
+  invalidateViews();
+}
+function tailAt(fd,end) {
+  const tail = Buffer.alloc(Math.min(64,end));
+  if (tail.length) readSync(fd,tail,0,tail.length,end-tail.length);
+  return tail;
+}
+function syncLedger(repairTail = false) {
+  if (!existsSync(EVENTS_FILE)) { resetLedger(); ledgerIdentity = ''; return; }
+  const fd = openSync(EVENTS_FILE, 'r');
+  let complete;
+  try {
+    const stat = fstatSync(fd,{bigint:true});
+    const identity = [stat.dev,stat.ino,stat.birthtimeNs].join(':');
+    const size = Number(stat.size);
+    if (size > offset && offset && !tailAt(fd,offset).equals(boundary)) resetLedger();
+    if (identity !== ledgerIdentity || size < offset || (size === offset && stat.mtimeNs !== previousMtime)) resetLedger();
+    ledgerIdentity = identity;
+    previousMtime = stat.mtimeNs;
+    const start = offset;
+    let position = offset, partial = Buffer.alloc(0);
+    while (position < size) {
+      const chunk = Buffer.allocUnsafe(Math.min(65536,size-position));
+      const count = readSync(fd,chunk,0,chunk.length,position);
+      if (!count) break;
+      position += count;
+      const bytes = Buffer.concat([partial,chunk.subarray(0,count)]);
+      const end = bytes.lastIndexOf(10)+1;
+      for (const line of bytes.toString('utf8',0,end).split('\n')) {
+        if (line.trim()) { try { remember(JSON.parse(line)); } catch { /* malformed complete line */ } }
       }
-    } catch {
-      /* ignore corrupt trailing line */
+      offset += end;
+      partial = bytes.subarray(end);
     }
+    if (position && position !== start) boundary = tailAt(fd,offset);
+    if (repairTail && offset < size) complete = offset;
+  } finally { closeSync(fd); }
+  if (complete !== undefined) truncateSync(EVENTS_FILE,complete);
+}
+function orderedEvents() {
+  if (orderDirty) {
+    ordered = [...allEvents].sort((a,b) => Date.parse(a.time)-Date.parse(b.time) ||
+      a.time.localeCompare(b.time) || a.event_id.localeCompare(b.event_id));
+    orderDirty = false;
   }
+  return ordered;
 }
 
 function moveFileSafe(src, dst) {
@@ -163,7 +219,7 @@ export async function compactSpool() {
   } catch (err) {
     compactRunning = false;
     if (err.code !== 'EADDRINUSE') throw err;
-    loadExistingEvents();
+    syncLedger();
     return {busy:true};
   }
 
@@ -172,12 +228,7 @@ export async function compactSpool() {
   let skipped = 0;
   let invalid = 0;
   try {
-    // A torn final write still has its input in spool. Replay it under the same lock.
-    if (existsSync(EVENTS_FILE)) {
-      const bytes = readFileSync(EVENTS_FILE);
-      if (bytes.length && bytes.at(-1) !== 10) truncateSync(EVENTS_FILE, bytes.lastIndexOf(10) + 1);
-    }
-    loadExistingEvents();
+    syncLedger(true);
     mkdirSync(SPOOL_DIR, { recursive: true });
     mkdirSync(SPOOL_DONE_DIR, { recursive: true });
 
@@ -219,11 +270,11 @@ export async function compactSpool() {
       }
       obj.audience = normalizeAudience(obj);
       appendEventDurable(obj);
-      seenEventIds.add(obj.event_id);
-      allEvents.push(obj);
+      remember(obj);
       moveFileSafe(fullPath, donePath);
       appended += 1;
     }
+    if (appended) syncLedger();
     return { appended, skipped, invalid };
   } finally {
     await new Promise(done => lock.close(done));
@@ -279,9 +330,11 @@ function sanitizeEventForView(ev) {
  */
 export function buildMessagesView({ viewer = '', pair = '', trace = '' } = {}) {
   const byMessageId = new Map();
+  const key = JSON.stringify([viewer,pair,trace]);
+  if (viewCache.has(key)) return viewCache.get(key);
   const orderedIds = [];
 
-  for (const raw of [...allEvents].sort((a,b) => Date.parse(a.time)-Date.parse(b.time) || a.time.localeCompare(b.time) || a.event_id.localeCompare(b.event_id))) {
+  for (const raw of orderedEvents()) {
     const aud = normalizeAudience(raw);
     // 协议第 6 节：无权成员整条裁剪，不返回存在提示/body_preview/body_path/body_sha256
     if (viewer && !aud.includes(viewer)) {
@@ -340,7 +393,10 @@ export function buildMessagesView({ viewer = '', pair = '', trace = '' } = {}) {
     }
   }
 
-  return orderedIds.map((id) => byMessageId.get(id));
+  const rows = orderedIds.map(id => byMessageId.get(id));
+  if (viewCache.size >= 32) viewCache.clear();
+  viewCache.set(key,rows);
+  return rows;
 }
 
 // The DSH log is projected onto metadata fields only.
@@ -372,12 +428,15 @@ function readLegacyDshMetadata(limit = 30) {
 }
 
 function getTraces(viewer = '') {
+  if (traceCache.has(viewer)) return traceCache.get(viewer);
   const set = new Set();
   for (const ev of allEvents) {
     if (viewer && !normalizeAudience(ev).includes(viewer)) continue;
     if (ev.trace_id) set.add(String(ev.trace_id));
   }
-  return [...set];
+  const traces = [...set];
+  traceCache.set(viewer,traces);
+  return traces;
 }
 
 function seedDemo() {
@@ -405,7 +464,6 @@ function seedDemo() {
 }
 if (demo) seedDemo();
 // 启动时先加载并归并一次
-loadExistingEvents();
 const bootStats = await compactSpool();
 // Serve the fixed demo from memory. Even forcibly closing its terminal leaves no sample files.
 const demoMetadata = demo ? readLegacyDshMetadata() : null;
@@ -436,17 +494,17 @@ async function state(params = {}) {
     messages, traces:getTraces(viewer), total_events:messages.reduce((n,m) => n + m.event_count, 0),
     dsh_bridge_meta:viewer === 'dsh' ? (demoMetadata ?? readLegacyDshMetadata(25)) : [], updated_at:new Date().toISOString()};
 }
-const api = {'/api/config': () => ({members, demo}), '/api/state': state};
+const api = {'/api/config': () => ({members, demo, access:demo ? 'demo' : 'operator', viewer_is_filter:true}), '/api/state': state};
 const embedded = !demo && Boolean(env.ANTIGRAVITY_SIDECAR_WEB_PORT) && !process.argv.includes('--serve');
 const port = demo ? demoPort : Number(embedded ? env.ANTIGRAVITY_SIDECAR_WEB_PORT : env.TRI_BRIDGE_BOARD_PORT || 0);
-const uiToken = embedded ? env.ANTIGRAVITY_SIDECAR_UI_TOKEN : '';
+const uiToken = embedded ? env.ANTIGRAVITY_SIDECAR_UI_TOKEN : demo ? '' : randomBytes(32).toString('hex');
 if (embedded && !uiToken) throw Error('Open the panel from an authenticated Antigravity host. For a local preview use --serve.');
 const css = readFileSync(join(__dirname,'styles.css'),'utf8');
 const html = readFileSync(join(__dirname,'index.html'),'utf8');
 // Styles are included in the document so an embedded browser needs no credential in subresource URLs.
 const page = html.replace('<link rel="stylesheet" href="/styles.css">', () => '<style>' + css + '</style>');
 function authorized(req,url) {
-  if (!embedded) return true;
+  if (demo) return true;
   const supplied = req.headers['x-sidecar-token'] || url.searchParams.get('token');
   if (typeof supplied !== 'string') return false;
   const a = Buffer.from(supplied), b = Buffer.from(uiToken);
@@ -473,7 +531,12 @@ const server = createServer(async (req,res) => {
 });
 server.listen(port,'127.0.0.1', () => {
   const actual = server.address().port;
-  if (!demo) { console.log(JSON.stringify({port:actual})); return; }
+  if (!demo) {
+    const info = {port:actual};
+    if (!embedded) info.url = 'http://127.0.0.1:' + actual + '/?token=' + uiToken;
+    console.log(JSON.stringify(info));
+    return;
+  }
   const url = 'http://127.0.0.1:' + actual + '/';
   console.log('Demo  ' + url);
   console.log('按 Enter 关闭演示 · Press Enter to close.');

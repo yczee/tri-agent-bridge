@@ -57,7 +57,7 @@ def settings():
     vals["timezone_offset_hours"]=float(os.environ.get(ENV["timezone_offset_hours"],data.get("timezone_offset_hours",8)))
     vals["timezone"]=timezone(timedelta(hours=vals["timezone_offset_hours"]))
     for key in defaults.keys()-{"timezone_offset_hours"}:
-        vals[key]=Path(vals[key]).expanduser().resolve()
+        vals[key] = (path.resolve().parent / Path(vals[key]).expanduser()).resolve()
     if not isinstance(data.get("members", {}), dict) or not isinstance(data.get("dsh", {}), dict):
         raise ValueError("Expected JSON objects for members and dsh in tri-bridge.json")
     members={**MEMBERS,**data.get("members",{})}

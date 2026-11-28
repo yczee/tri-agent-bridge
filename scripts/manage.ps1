@@ -56,7 +56,7 @@ try {
     elseif ($automatic) { $code = Invoke-MenuAction 'doctor' }
     else {
         do {
-            Write-Host '三端会话桥 · 日常控制'
+            Write-Host 'DSH、Antigravity、Codex Desktop三代理桥 · 日常控制'
             Write-Host "1  三端体检`n2  静音 / 解除静音`n3  从剪贴板切换 Codex 窗口`n4  打开面板演示`n5  打开提示词目录`n6  重新运行安装向导`n0  退出"
             $selection = Read-Host '请选择'
             if ([string]::IsNullOrWhiteSpace($selection) -or $selection -eq '0') { break }

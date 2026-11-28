@@ -118,7 +118,9 @@ def doctor():
 
 
 def ps_quote(value):
-    return "'" + str(value).replace("'", "''") + "'"
+    # PowerShell also treats typographic apostrophes as single-quote delimiters.
+    escaped = "".join("'" + char if char in "'\u2018\u2019\u201a\u201b" else char for char in str(value))
+    return "'" + escaped + "'"
 
 
 def prompts(args):

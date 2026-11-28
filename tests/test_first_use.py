@@ -17,7 +17,7 @@ from scripts import check_sanitize
 
 ROOT = Path(__file__).resolve().parents[1]
 
-@unittest.skipUnless(os.name == "nt", "Windows installer and shortcut")
+@unittest.skipUnless(os.name == "nt" or os.environ.get("TRI_REQUIRE_BOTH_PS") == "1", "Windows installer and shortcut")
 class FirstUseTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory(prefix="bridge UX ")
@@ -54,6 +54,8 @@ class FirstUseTests(unittest.TestCase):
     def test_install_outside_repo_and_staged_clients(self):
         for shell in ("powershell","pwsh"):
             if not shutil.which(shell):
+                if os.environ.get("TRI_REQUIRE_BOTH_PS") == "1":
+                    self.fail(f"Required PowerShell host is missing: {shell}")
                 continue
             with self.subTest(shell=shell):
                 home=self.home/shell
@@ -76,7 +78,10 @@ class FirstUseTests(unittest.TestCase):
                 self.assertEqual(current["token"],old_settings["token"]);self.assertEqual(current["waitMs"],12500)
                 panel=home/".gemini/config/plugins/tri-chat-panel/sidecars/board/sidecar.json"
                 manifest=json.loads(panel.read_bytes())
-                self.assertEqual(manifest["args"],[str(self.repo/"sidecar/main.mjs"),"--config",str(cfg)])
+                english = json.loads((dsh/"dsh-tri-bridge/locale/en.json").read_bytes())
+                self.assertIn("DSH, Antigravity, and Codex Desktop Tri-Agent Bridge",json.dumps(english))
+                self.assertIn("DSH、Antigravity、Codex Desktop三代理桥", [v["title"] for v in manifest["ui_config"]["views"]])
+                self.assertEqual(manifest["args"],[str(self.repo/"sidecar/main.mjs"),"--host-config",str(cfg)])
                 node=shutil.which("node")
                 preview=json.loads(self.execute([node,*manifest["args"],"--once"]))
                 self.assertEqual(Path(preview["state_dir"]),state)
@@ -109,6 +114,42 @@ class FirstUseTests(unittest.TestCase):
                 panel.write_bytes(old_panel)
                 self.install(shell,"-Uninstall");self.install(shell,"-Uninstall")
                 self.assertFalse(panel.exists());self.assertTrue((state/"routing_policy.json").exists())
+
+    def test_plugin_transaction_recovers_and_preserves_local_edits(self):
+        shell="powershell"
+        flags=("-StateDir",self.state,"-DshBridgeDir",self.dsh,"-InstallAntigravityPlugin")
+        installer=self.repo/"scripts/install.ps1"
+        target=self.dsh/"dsh-tri-bridge/index.js"
+        target.parent.mkdir(parents=True)
+        target.write_text("local first install",encoding="utf8")
+        self.install(shell,*flags,code=1)
+        self.assertEqual(target.read_text(),"local first install")
+        identical = (self.repo/"plugins/dsh-bridge/index.js").read_bytes()
+        target.write_bytes(identical)
+        self.install(shell,*flags,code=1)
+        self.assertEqual(target.read_bytes(), identical)
+        target.unlink()
+        self.install(shell,*flags)
+        original=installer.read_bytes()
+        needle=b"SaveText $targets[$item.key] $item.content"
+        self.assertEqual(original.count(needle),1)
+        src=self.repo/"plugins/dsh-bridge/index.js"
+        src.write_bytes(src.read_bytes()+b"\n// fixture upgrade\n")
+        staged=src.read_bytes()
+        installer.write_bytes(original.replace(needle,needle+b"\n        throw 'interrupted fixture'"))
+        self.install(shell,*flags,code=1)
+        journal=self.home/".tri-agent-bridge/plugin-upgrade.json"
+        self.assertTrue(journal.exists())
+        self.assertEqual(target.read_bytes(),staged)
+        installer.write_bytes(original)
+        target.write_bytes(b"locally edited during recovery")
+        self.install(shell,*flags,code=1)
+        self.assertEqual(target.read_bytes(),b"locally edited during recovery")
+        self.assertTrue(journal.exists())
+        target.write_bytes(staged)
+        self.install(shell,*flags)
+        self.assertFalse(journal.exists())
+        self.install(shell,*flags)
 
     def test_outside_directory_entrypoints_and_cold_start(self):
         for module in ("send_from_antigravity","send_to_antigravity","send_to_dsh"):

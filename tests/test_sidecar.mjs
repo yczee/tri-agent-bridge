@@ -11,6 +11,8 @@ import {join, dirname} from 'node:path';
 import {fileURLToPath} from 'node:url';
 const here=dirname(fileURLToPath(import.meta.url)), script=join(here,'../sidecar/main.mjs');
 
+const browserMissing = !executable || typeof WebSocket !== 'function';
+if (process.env.TRI_REQUIRE_BROWSER === '1') assert.ok(!browserMissing, 'Required browser or WebSocket unavailable');
 function fixture(t) {
   const home=mkdtempSync(join(here,'board-'));
   t.after(()=>rmSync(home,{recursive:true,force:true,maxRetries:5,retryDelay:50}));
@@ -34,7 +36,8 @@ async function server(t,f,args=[script,'--serve']) {
   const reader=createInterface({input:child.stdout});
   const msg=await Promise.race([once(reader,'line').then(([line])=>line),once(child,'exit').then(([code])=>{throw Error('Early exit '+code);})]);
   reader.close();
-  return 'http://127.0.0.1:'+JSON.parse(msg).port;
+  const info = JSON.parse(msg);
+  return info.url || 'http://127.0.0.1:'+info.port;
 }
 test('durable ordered replay, malformed inputs, duplicate ID and torn tail',t=>{
   const f=fixture(t);
@@ -55,9 +58,14 @@ test('GET-only panel with custom names, whole-event filtering and strict metadat
   f.event(3,{message_id:'empty',audience:[],body_preview:'empty audience'});
   writeFileSync(join(f.dsh,'bridge.log.jsonl'),JSON.stringify({requestId:'fixture-id',ok:true,text:'omit-body',
     sessionId:'omit-session',token:'omit-key',reason:'omit-reason'})+'\n');
-  const origin=await server(t,f);
-  const get=async path=>(await fetch(origin+path)).json();
-  const conf=await get('/api/config');assert.equal(conf.members.dsh,'Harness');
+  const address=new URL(await server(t,f)),origin=address.origin;
+  const headers={'x-sidecar-token':address.searchParams.get('token')};
+  assert.equal((await fetch(origin+'/api/state')).status,401);
+  assert.equal((await fetch(origin+'/api/config?token=invalid')).status,401);
+  const second=new URL(await server(t,f));
+  assert.notEqual(second.searchParams.get('token'),headers['x-sidecar-token']);
+  const get=async path=>(await fetch(origin+path,{headers})).json();
+  const conf=await get('/api/config');assert.equal(conf.members.dsh,'Harness');assert.equal(conf.access,'operator');
   const defaultView=await get('/api/state');assert.deepEqual(defaultView.messages,[]);
   assert.deepEqual(defaultView.traces,[]);assert.equal(defaultView.total_events,0);
   const allowed=await get('/api/state?viewer=Harness&pair=codex:dsh');
@@ -67,10 +75,67 @@ test('GET-only panel with custom names, whole-event filtering and strict metadat
   const hidden=await get('/api/state?viewer=antigravity');
   assert.doesNotMatch(JSON.stringify(hidden),/only for recipients|trace-only|fixture-id|mid-one/);
   for(const method of ['POST','PUT','DELETE','PATCH'])assert.equal((await fetch(origin+'/api/state',{method})).status,405);
-  assert.equal((await fetch(origin+'/api/state?viewer=unknown')).status,400);
+  assert.equal((await fetch(origin+'/api/state?viewer=unknown',{headers})).status,400);
 });
 
-test('installed panel protocol and standalone browser views', {skip: !executable || typeof WebSocket !== 'function', timeout:60000}, async t=>{
+test('config precedence and relative state across working directories',t=>{
+  const f=fixture(t);
+  delete f.env.TRI_BRIDGE_STATE_DIR;
+  const explicit=join(f.home,'explicit.json'), host=join(f.home,'host.json');
+  for(const [path,name] of [[explicit,'explicit'],[host,'host']])writeFileSync(path,JSON.stringify({state_dir:name}));
+  for(const cwd of [f.home,f.dsh]){
+    for(const [args,env,expected] of [
+      [['--host-config',host,'--config',explicit],f.env,join(f.home,'explicit')],
+      [['--host-config',host],f.env,f.state],
+      [['--host-config',host],{...f.env,TRI_BRIDGE_CONFIG:''},join(f.home,'host')],
+    ]){
+      const p=spawnSync(process.execPath,[script,'--once',...args],{cwd,env,encoding:'utf8'});
+      assert.equal(p.status,0,p.stderr);assert.equal(JSON.parse(p.stdout).state_dir,expected);
+    }
+  }
+});
+
+test('idle reads of a long ledger do not replay the ledger',async t=>{
+  const f=fixture(t),ledger=join(f.state,'events.jsonl'),counter=join(f.home,'reads.txt');
+  const rows=Array.from({length:2400},(_,i)=>JSON.stringify({event_id:'evt-long-'+i,time:new Date(i).toISOString(),
+    message_id:'sample-'+i,sender:'codex',receiver:'dsh',status:'landed',audience:['codex','dsh']}));
+  writeFileSync(ledger,rows.join('\n')+'\n');
+  const preload=join(f.home,'observe.cjs');
+  writeFileSync(preload,`const fs=require('node:fs'), tracked=new Set();
+const open=fs.openSync,close=fs.closeSync,read=fs.readSync,whole=fs.readFileSync;
+fs.openSync=(p,...a)=>{const fd=open(p,...a);if(String(p)===process.env.TEST_LEDGER)tracked.add(fd);return fd;};
+fs.closeSync=fd=>{tracked.delete(fd);return close(fd);};
+fs.readSync=(fd,...a)=>{const n=read(fd,...a);if(tracked.has(fd))fs.appendFileSync(process.env.TEST_COUNTER,n+'\\n');return n;};
+fs.readFileSync=(p,...a)=>{if(String(p)===process.env.TEST_LEDGER)fs.appendFileSync(process.env.TEST_COUNTER,fs.statSync(p).size+'\\n');return whole(p,...a);};
+require('node:module').syncBuiltinESMExports();`);
+  Object.assign(f.env,{TEST_LEDGER:ledger,TEST_COUNTER:counter});
+  const serverUrl=new URL(await server(t,f,['--require',preload,script,'--serve']));
+  const get=()=>fetch(serverUrl.origin+'/api/state?viewer=antigravity',{headers:{'x-sidecar-token':serverUrl.searchParams.get('token')}});
+  const size=()=>readFileSync(counter,'utf8').trim().split(/\s+/).reduce((n,s)=>n+Number(s),0);
+  const before=size();assert.ok(before>=Buffer.byteLength(rows.join('\n')));
+  for(let i=0;i<3;i++)assert.equal((await get()).status,200);
+  assert.ok(size()-before<1024);
+  f.event(9,{sender:'antigravity',receiver:'codex',audience:['antigravity']});
+  assert.equal((await (await get()).json()).messages.length,1);
+});
+
+test('two live compactors agree after concurrent reads and ledger replacement',async t=>{
+  const f=fixture(t);
+  const first=new URL(await server(t,f)),second=new URL(await server(t,f));
+  const read=async entry=>(await fetch(entry.origin+'/api/state?viewer=dsh',
+    {headers:{'x-sidecar-token':entry.searchParams.get('token')}})).json();
+  for(let i=0;i<35;i++) f.event(i,{message_id:'concurrent-'+i});
+  await Promise.all([read(first),read(second)]);
+  for(const address of [first,second]) assert.equal((await read(address)).messages.length,35);
+  const ledger=join(f.state,'events.jsonl');
+  const rows=readFileSync(ledger,'utf8').trim().split('\n');
+  assert.equal(rows.length,35);
+  writeFileSync(ledger,rows[0]+'\n'+rows[1]+'\n'+'incomplete');
+  for(const address of [first,second]) assert.equal((await read(address)).messages.length,2);
+  assert.equal(readFileSync(ledger,'utf8'),rows[0]+'\n'+rows[1]+'\n');
+});
+
+test('installed panel protocol and standalone browser views', {skip: browserMissing, timeout:60000}, async t=>{
   const cleanups=[];
   const scope={after:fn=>cleanups.push(fn)};
   t.after(async()=>{for(const fn of cleanups.reverse())await fn();});
@@ -164,7 +229,7 @@ test('demo preview ignores live settings, enforces read-only views and leaves no
 });
 
 test('browser preserves trace, member and pair across language changes and paints distinct status badges',
-  {skip:!executable || typeof WebSocket!=='function',timeout:60000},async t=>{
+  {skip:browserMissing,timeout:60000},async t=>{
     const cleanups=[], scope={after:fn=>cleanups.push(fn)};
     t.after(async()=>{for(const fn of cleanups.reverse())await fn();});
     const {url,home}=await startDemo(scope);
@@ -181,8 +246,10 @@ test('browser preserves trace, member and pair across language changes and paint
     await browser.until("document.querySelectorAll('article .trace-tag').length===2");
     if(await browser.evaluate("document.documentElement.lang")!=='zh')await browser.evaluate("document.querySelector('#language').click()");
     assert.equal(await browser.evaluate("document.querySelector('#count').textContent"),'2 条消息');
+    assert.equal(await browser.evaluate("document.title"),'DSH、Antigravity、Codex Desktop三代理桥 · 演示');
     await browser.evaluate("document.querySelector('#language').click()");
     assert.equal(await browser.evaluate("document.querySelector('#count').textContent"),'2 messages');
+    assert.equal(await browser.evaluate("document.title"),'DSH, Antigravity, and Codex Desktop Tri-Agent Bridge · Demo');
     assert.deepEqual(await browser.evaluate("[document.querySelector('#viewer').value,document.querySelector('#trace').value,document.querySelector('[aria-pressed=true]').dataset.pair]"),['dsh','sample-check','codex:dsh']);
     assert.equal(await browser.evaluate("[...document.querySelectorAll('article .trace-tag')].every(el=>el.textContent==='sample-check')"),true);
     await choose('viewer','antigravity');

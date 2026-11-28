@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<link rel="icon" href="data:,"><title>三端会话</title><link rel="stylesheet" href="/styles.css"></head>
+<link rel="icon" href="data:,"><title>DSH、Antigravity、Codex Desktop三代理桥</title><link rel="stylesheet" href="/styles.css"></head>
 <body><main>
 <header><div><h1 id="title"></h1><div class="summary"><span id="connection" role="status"></span><span id="count"></span></div></div>
 <button id="language" type="button"></button></header>
@@ -18,11 +18,11 @@ const text = (tag,value,cls) => {
   return node;
 };
 const words = {
-  zh:{title:'三端会话',demo:'三端会话 · 演示',viewer:'成员视角',trace:'任务追踪',allTraces:'全部任务',all:'全部对话',
+  zh:{title:'DSH、Antigravity、Codex Desktop三代理桥',demo:'DSH、Antigravity、Codex Desktop三代理桥 · 演示',viewer:'成员视角',trace:'任务追踪',allTraces:'全部任务',all:'全部对话',
     pair:'会话筛选',messages:'消息',language:'English',switchLang:'Switch to English',waiting:'正在连接',live:'已连接',
     offline:'连接中断',empty:'当前视图暂无消息。',activity:'活动记录',req:'请求回显',id:'消息号回显',
     yes:'有',no:'无',unknown:'未知',accepted:'已受理',landed:'已送达',answered:'已回复',failed:'失败',muted:'已静音',rejected:'已拦截'},
-  en:{title:'Bridge messages',demo:'Bridge messages · Demo',viewer:'View as',trace:'Trace',allTraces:'All traces',all:'All pairs',
+  en:{title:'DSH, Antigravity, and Codex Desktop Tri-Agent Bridge',demo:'DSH, Antigravity, and Codex Desktop Tri-Agent Bridge · Demo',viewer:'View as',trace:'Trace',allTraces:'All traces',all:'All pairs',
     pair:'Conversation pair',messages:'messages',language:'中文',switchLang:'切换为中文',waiting:'Connecting',live:'Connected',
     offline:'Disconnected',empty:'No messages in this view.',activity:'activity',req:'Request echo',id:'Message ID echo',
     yes:'yes',no:'no',unknown:'unknown',accepted:'Accepted',landed:'Delivered',answered:'Answered',failed:'Failed',muted:'Muted',rejected:'Rejected'}
@@ -84,6 +84,8 @@ function drawFilters() {
 function labels() {
   document.documentElement.lang = lang;
   document.title = el('title').textContent = tr(demo?'demo':'title');
+  el('title').title = document.title;
+  el('viewer').title = lang === 'zh' ? '操作者可切换成员视角以筛选消息' : 'Operator view: filter messages by member';
   el('language').textContent = tr('language');
   el('language').setAttribute('aria-label',tr('switchLang'));
   el('view-label').textContent = tr('viewer'); el('trace-label').textContent = tr('trace');

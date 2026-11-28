@@ -37,7 +37,16 @@ def catalog(base):
                 for tid, path, cwd, ms, updated, title in rows}
 
 
-_QUEUE_RECEIPT = re.compile(r"Queued message ([0-9a-fA-F-]{36}) for thread [0-9a-fA-F-]{36}\.?\Z")
+_QUEUE_RECEIPT = re.compile(r"Queued message ([0-9a-fA-F-]{36}) for thread ([0-9a-fA-F-]{36})\.?\Z")
+
+
+def queue_receipt(text, thread_id):
+    match = _QUEUE_RECEIPT.fullmatch(text.strip())
+    if not match:
+        return None
+    if match[2].lower() != thread_id.lower():
+        raise Unresolved("codex_queue_thread_mismatch")
+    return match[1].lower()
 
 
 def queued_ids(audit_path):

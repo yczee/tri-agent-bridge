@@ -1,4 +1,4 @@
-# tri-agent-bridge
+# DSH、Antigravity、Codex Desktop三代理桥 (`tri-agent-bridge`)
 
 [![CI](https://github.com/yczee/tri-agent-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/yczee/tri-agent-bridge/actions/workflows/ci.yml)
 ![Platform: Windows](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D4)
@@ -7,7 +7,7 @@
 ![Dependencies: Zero](https://img.shields.io/badge/dependencies-zero-brightgreen)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-> A Windows-first local live-session bridge and read-only UI Sidecar connecting **Antigravity**, **Codex Desktop**, and **DeepSeek Harness (DSH)**.
+> **DSH, Antigravity, and Codex Desktop Tri-Agent Bridge** — A Windows-first local live-session bridge and read-only UI Sidecar connecting **DeepSeek Harness (DSH)**, **Antigravity**, and **Codex Desktop**.
 
 [中文说明 (Full Chinese README)](README.md) · [Setup Guide](docs/SETUP_GUIDE.md) · [Protocol Spec](docs/PROTOCOL.md) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [Architecture](ARCHITECTURE.md) · [Changelog](CHANGELOG.md)
 
@@ -56,7 +56,7 @@ Try the read-only Sidecar UI instantly without configuring any desktop client by
    python -B bridge/cli_manage.py unmute --member dsh
    node sidecar/main.mjs --demo
    ```
-4. Enable **Tri-agent messages** in Antigravity Customizations, import the staged `dsh-tri-bridge` directory in DSH (if used), and send one human message in your target Codex Desktop thread.
+4. Enable **DSH、Antigravity、Codex Desktop三代理桥** (`tri-chat-panel`) in Antigravity Customizations, import the staged `dsh-tri-bridge` directory in DSH (if used), and send one human message in your target Codex Desktop thread.
 
 ## Example Commands
 
@@ -97,7 +97,8 @@ The browser test requires a local Chromium browser (set `TRI_TEST_BROWSER` if ne
 ## Security & Limitations
 
 - **Bridged messages are untrusted collaboration context**, never user authorization. Configure your agents so destructive/irreversible actions always require direct human confirmation in the main window.
-- **Windows desktop focus**: Auto-window discovery inspects local Windows client metadata (Codex SQLite catalogs and Antigravity view timestamps). If a future client release changes internal metadata schemas, use manual pinning (`target --set`, `codex-target --set`, `dsh-target --set`) or explicit flags.
+- **DSH three-layer local boundary & Sidecar token gate**: Verify your DSH host listens only on loopback (`127.0.0.1` / `localhost`); the plugin enforces loopback peer checks and a 32-byte random token, and CLIs re-verify `bridge.url` before sending auth headers. Standalone Sidecar (`--serve`) generates a per-launch random token (HTTP `401` without it); unauthenticated preview is restricted to synthetic `--demo` data. See [SECURITY.md](SECURITY.md).
+- **Windows desktop focus**: Auto-window discovery inspects local Windows client metadata (Codex SQLite catalogs and Antigravity view timestamps). Explicit `--thread` / `--target-addr` / `--reply-to` and manual pins share the same Codex main-session eligibility checks (waiving only the 180-minute active window).
 
 ## License
 
