@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" role="img" aria-label="Bridge">
+  <rect x="4" y="4" width="120" height="120" rx="26" fill="#1f2430"/>
+  <path d="M24 88h80" stroke="#5b6478" stroke-width="6" stroke-linecap="round"/>
+  <path d="M32 80V58m32 22V46m32 34V58" stroke="#8ab4ff" stroke-width="6" stroke-linecap="round"/>
+  <path d="M22 88c8-26 22-40 42-40s34 14 42 40" fill="none" stroke="#d6e2ff" stroke-width="6" stroke-linecap="round"/>
+  <circle cx="64" cy="48" r="7" fill="#d6e2ff"/>
+</svg>

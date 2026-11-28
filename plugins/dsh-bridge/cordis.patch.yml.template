@@ -1,0 +1,7 @@
+- insert:
+    - id: dsh-tri-bridge
+      name: 'dsh-tri-bridge'
+      config:
+        routePath: {{ROUTE_PATH}}
+        configFile: {{CONFIG_FILE}}
+        urlFile: {{URL_FILE}}

@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "state_dir": "~/.tri-agent-bridge/state",
+  "dsh_bridge_dir": "~/.tri-agent-bridge/dsh",
+  "codex_home": "~/.codex",
+  "antigravity_app_data": "~/.gemini/antigravity",
+  "antigravity_agentapi_exe": "",
+  "timezone_offset_hours": 8,
+  "members": {
+    "antigravity": "Antigravity",
+    "codex": "Codex",
+    "dsh": "DSH"
+  },
+  "dsh": {
+    "route_path": "/tri-bridge",
+    "default_target_mode": "auto",
+    "auto_blank_policy": "focus",
+    "auto_max_idle_hours": 0,
+    "wait_ms": 300000
+  }
+}

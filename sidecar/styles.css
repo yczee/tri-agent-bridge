@@ -1,0 +1,14 @@
+* { box-sizing: border-box; }
+:root { color-scheme: light dark; font: 15px/1.5 'Segoe UI', sans-serif; }
+body { margin: 0; background: var(--background, Canvas); color: var(--foreground, CanvasText); }
+main { max-width: 54rem; margin: auto; padding: clamp(1rem,4vw,2.5rem); }
+header, nav { display: flex; gap: .6rem; align-items: center; flex-wrap: wrap; }
+header { justify-content: space-between; } h1 { font-size: 1.65rem; }
+button, select { font: inherit; border: 1px solid GrayText; border-radius: .45rem; padding: .3rem .65rem; cursor: pointer; }
+button[aria-pressed="true"] { color: HighlightText; background: Highlight; }
+article { padding: 1rem 0; border-top: 1px solid GrayText; overflow-wrap: anywhere; }
+time, small { color: GrayText; font-size: .85rem; } time { margin-left: .75rem; }
+article p, pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+strong { border-left: 4px solid var(--accent); padding-left: .5rem; }
+[data-member="antigravity"] { --accent: #4784ce; } [data-member="codex"] { --accent: #398c77; }
+[data-member="dsh"] { --accent: #a678c6; }

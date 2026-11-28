@@ -1,0 +1,23 @@
+{
+  "command": "node",
+  "args": [
+    "{{SIDECAR_MAIN_PATH}}"
+  ],
+  "restart_policy": "always",
+  "display_name": "Bridge messages",
+  "description": "Read-only conversation activity / 只读会话流水",
+  "has_web_ui": true,
+  "agent_permissions": {
+    "allows_user_interactions": false
+  },
+  "ui_config": {
+    "display_name": "Bridge messages",
+    "views": [
+      {
+        "path": "/",
+        "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
+        "title": "Bridge messages"
+      }
+    ]
+  }
+}

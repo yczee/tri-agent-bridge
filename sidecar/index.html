@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" href="data:,"><title>Bridge messages</title><link rel="stylesheet" href="/styles.css"></head>
+<body><main><header><h1>Bridge messages</h1><label>View as <select id="viewer"></select></label></header>
+<nav id="pairs" aria-label="Conversation pair"></nav><p role="status" id="status"></p>
+<section id="messages" aria-label="Messages"></section><details hidden><summary id="meta-title">DSH activity</summary><pre id="meta"></pre></details>
+</main><script>
+const el = id => document.getElementById(id);
+const text = (tag,value) => Object.assign(document.createElement(tag),{textContent:value});
+const tri = value => value === true ? 'yes' : value === false ? 'no' : 'unknown';
+let members, pair = 'all', generation = 0;
+async function get(path) {
+  const token = new URLSearchParams(location.search).get('token');
+  const response = await fetch(path, {headers:token ? {'X-Sidecar-Token':token} : {}});
+  if (!response.ok) throw Error('Panel request failed (' + response.status + ')');
+  return response.json();
+}
+async function refresh() {
+  const serial = ++generation;
+  try {
+    const data = await get('/api/state?' + new URLSearchParams({viewer:el('viewer').value,pair}));
+    if (generation !== serial) return;
+    const list = document.createDocumentFragment();
+    for (const m of data.messages) {
+      const item = document.createElement('article');
+      const direction = text('strong', members[m.sender] + ' → ' + members[m.receiver]);
+      direction.dataset.member = m.sender;
+      item.append(direction,text('time',new Date(m.time).toLocaleString()),text('p',m.body_preview || ''),
+        text('small',[m.wire_id && 'msg-' + m.wire_id,m.status,'Request echo ' + tri(m.evidence.request_echo_seen),
+          'Message ID echo ' + tri(m.evidence.msg_id_echoed)].filter(Boolean).join(' · ')));
+      list.append(item);
+    }
+    el('messages').replaceChildren(list);
+    el('meta').textContent = data.dsh_bridge_meta.map(m => JSON.stringify(m)).join('\n');
+    el('meta').parentElement.hidden = !data.dsh_bridge_meta.length;
+    el('status').textContent = data.messages.length ? '' : 'No messages in this view.';
+  } catch(error) {if (serial === generation) {el('messages').replaceChildren();el('meta').textContent='';el('status').textContent=error.message;}}
+}
+async function start() {
+  ({members} = await get('/api/config'));
+  el('meta-title').textContent = members.dsh + ' activity';
+  const keys = Object.keys(members);
+  keys.forEach(k => el('viewer').add(new Option(members[k],k)));
+  const pairs = [['all','All pairs'],...keys.flatMap((a,i) => keys.slice(i+1).map(b => [a+':'+b,members[a]+' / '+members[b]]))];
+  for (const [id,name] of pairs) {
+    const button = text('button',name); button.setAttribute('aria-pressed',String(pair === id));
+    button.onclick = () => {pair=id;for(const b of el('pairs').children)b.setAttribute('aria-pressed',String(b===button));refresh();};
+    el('pairs').append(button);
+  }
+  el('viewer').onchange=() => {el('messages').replaceChildren();el('meta').textContent='';refresh();};
+  await refresh();setInterval(refresh,2500);
+}
+window.addEventListener('message', event => {
+  if (window.parent === window || event.source !== window.parent || event.data?.type !== 'theme-change') return;
+  const colors = event.data.payload?.cssVariables || {};
+  for (const key of ['--background','--foreground']) {
+    if (typeof colors[key] === 'string' && CSS.supports('color',colors[key]))
+      document.documentElement.style.setProperty(key,colors[key]);
+  }
+});
+start().catch(error => el('status').textContent=error.message);
+</script></body></html>

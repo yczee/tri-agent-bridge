@@ -1,0 +1,33 @@
+{
+  "name": "dsh-tri-bridge",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Authenticated local bridge for attributed external messages.",
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./client": "./client.js"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "auto-target.js",
+    "client.js"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "inject": [
+        "@deepseek-ai/dsh-api-session-controller"
+      ],
+      "platform": "web",
+      "immediately": true
+    }
+  }
+}

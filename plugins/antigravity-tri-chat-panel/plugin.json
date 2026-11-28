@@ -1,0 +1,6 @@
+{
+  "name": "tri-chat-panel",
+  "displayName": "Tri-agent messages · 三端会话",
+  "description": "Read-only collaboration panel / 只读协作消息面板",
+  "version": "1.0.0"
+}

@@ -1,0 +1,47 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Node / OS
+node_modules/
+.DS_Store
+Thumbs.db
+
+# Local runtime state & secrets (never commit!)
+state/
+runtime/
+outbox/
+payloads/
+spool/
+spool_done/
+*.log
+*.jsonl
+*.lock
+*.sqlite
+*.sqlite-*
+.env
+.env.*
+bridge.url
+bridge.config.json
+tri-bridge.local.json
+routing_policy.json
+wire_reserve.json
+processed_ids.json
+reply_routes.json
+target_conversation.txt
+codex_target.txt
+dsh_target.txt
+self_name.txt
+codex.path
+
+# Rendered local manifests
+plugins/antigravity-tri-chat-panel/sidecars/board/sidecar.json
+plugins/dsh-bridge/cordis.patch.yml
+
+# Interrupted test sandbox directories
+tests/isolated-*/
+tests/tmp*/
