@@ -22,7 +22,7 @@ class FirstUseTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory(prefix="bridge UX ")
         self.addCleanup(temp.cleanup)
-        self.base = Path(temp.name) / "测试 用户"
+        self.base = Path(temp.name).resolve() / "测试 用户"
         self.repo = self.base / "下载 工具"
         self.cwd = self.base / "other directory"
         self.cwd.mkdir(parents=True)

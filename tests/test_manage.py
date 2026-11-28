@@ -16,7 +16,7 @@ class ManagementTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory(prefix="bridge setup ")
         self.addCleanup(temp.cleanup)
-        self.base = Path(temp.name) / "首次安装 用户's"
+        self.base = Path(temp.name).resolve() / "首次安装 用户's"
         self.repo = self.base / "下载 工具"
         self.repo.mkdir(parents=True)
         for name in ("bridge", "scripts", "plugins", "config", "sidecar"):
