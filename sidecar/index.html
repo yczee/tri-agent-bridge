@@ -1,62 +1,135 @@
 <!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<link rel="icon" href="data:,"><title>Bridge messages</title><link rel="stylesheet" href="/styles.css"></head>
-<body><main><header><h1>Bridge messages</h1><label>View as <select id="viewer"></select></label></header>
-<nav id="pairs" aria-label="Conversation pair"></nav><p role="status" id="status"></p>
-<section id="messages" aria-label="Messages"></section><details hidden><summary id="meta-title">DSH activity</summary><pre id="meta"></pre></details>
+<html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" href="data:,"><title>三端会话</title><link rel="stylesheet" href="/styles.css"></head>
+<body><main>
+<header><div><h1 id="title"></h1><div class="summary"><span id="connection" role="status"></span><span id="count"></span></div></div>
+<button id="language" type="button"></button></header>
+<section class="filters"><label><span id="view-label"></span><select id="viewer"></select></label>
+<label><span id="trace-label"></span><select id="trace"></select></label></section>
+<nav id="pairs"></nav>
+<p role="status" id="status"></p><section id="messages"></section>
+<details hidden><summary id="meta-title"></summary><pre id="meta"></pre></details>
 </main><script>
 const el = id => document.getElementById(id);
-const text = (tag,value) => Object.assign(document.createElement(tag),{textContent:value});
-const tri = value => value === true ? 'yes' : value === false ? 'no' : 'unknown';
-let members, pair = 'all', generation = 0;
+const text = (tag,value,cls) => {
+  const node = document.createElement(tag);
+  node.textContent = value;
+  if (cls) node.className = cls;
+  return node;
+};
+const words = {
+  zh:{title:'三端会话',demo:'三端会话 · 演示',viewer:'成员视角',trace:'任务追踪',allTraces:'全部任务',all:'全部对话',
+    pair:'会话筛选',messages:'消息',language:'English',switchLang:'Switch to English',waiting:'正在连接',live:'已连接',
+    offline:'连接中断',empty:'当前视图暂无消息。',activity:'活动记录',req:'请求回显',id:'消息号回显',
+    yes:'有',no:'无',unknown:'未知',accepted:'已受理',landed:'已送达',answered:'已回复',failed:'失败',muted:'已静音',rejected:'已拦截'},
+  en:{title:'Bridge messages',demo:'Bridge messages · Demo',viewer:'View as',trace:'Trace',allTraces:'All traces',all:'All pairs',
+    pair:'Conversation pair',messages:'messages',language:'中文',switchLang:'切换为中文',waiting:'Connecting',live:'Connected',
+    offline:'Disconnected',empty:'No messages in this view.',activity:'activity',req:'Request echo',id:'Message ID echo',
+    yes:'yes',no:'no',unknown:'unknown',accepted:'Accepted',landed:'Delivered',answered:'Answered',failed:'Failed',muted:'Muted',rejected:'Rejected'}
+};
+let lang = /^en\b/i.test(navigator.language) ? 'en' : 'zh';
+let members = {}, demo = false, pair = 'all', trace = '', serial = 0, latest = null, traces = [], connection = 'waiting';
+const tr = k => words[lang][k];
+const tri = v => tr(v === true ? 'yes' : v === false ? 'no' : 'unknown');
+
 async function get(path) {
   const token = new URLSearchParams(location.search).get('token');
-  const response = await fetch(path, {headers:token ? {'X-Sidecar-Token':token} : {}});
-  if (!response.ok) throw Error('Panel request failed (' + response.status + ')');
+  const response = await fetch(path,{headers:token ? {'X-Sidecar-Token':token} : {}});
+  if (!response.ok) throw Error(String(response.status));
   return response.json();
 }
-async function refresh() {
-  const serial = ++generation;
-  try {
-    const data = await get('/api/state?' + new URLSearchParams({viewer:el('viewer').value,pair}));
-    if (generation !== serial) return;
-    const list = document.createDocumentFragment();
-    for (const m of data.messages) {
-      const item = document.createElement('article');
-      const direction = text('strong', members[m.sender] + ' → ' + members[m.receiver]);
-      direction.dataset.member = m.sender;
-      item.append(direction,text('time',new Date(m.time).toLocaleString()),text('p',m.body_preview || ''),
-        text('small',[m.wire_id && 'msg-' + m.wire_id,m.status,'Request echo ' + tri(m.evidence.request_echo_seen),
-          'Message ID echo ' + tri(m.evidence.msg_id_echoed)].filter(Boolean).join(' · ')));
-      list.append(item);
-    }
-    el('messages').replaceChildren(list);
-    el('meta').textContent = data.dsh_bridge_meta.map(m => JSON.stringify(m)).join('\n');
-    el('meta').parentElement.hidden = !data.dsh_bridge_meta.length;
-    el('status').textContent = data.messages.length ? '' : 'No messages in this view.';
-  } catch(error) {if (serial === generation) {el('messages').replaceChildren();el('meta').textContent='';el('status').textContent=error.message;}}
-}
-async function start() {
-  ({members} = await get('/api/config'));
-  el('meta-title').textContent = members.dsh + ' activity';
-  const keys = Object.keys(members);
-  keys.forEach(k => el('viewer').add(new Option(members[k],k)));
-  const pairs = [['all','All pairs'],...keys.flatMap((a,i) => keys.slice(i+1).map(b => [a+':'+b,members[a]+' / '+members[b]]))];
-  for (const [id,name] of pairs) {
-    const button = text('button',name); button.setAttribute('aria-pressed',String(pair === id));
-    button.onclick = () => {pair=id;for(const b of el('pairs').children)b.setAttribute('aria-pressed',String(b===button));refresh();};
-    el('pairs').append(button);
+function drawMessages() {
+  const list = document.createDocumentFragment();
+  const messages = latest?.messages || [];
+  for (const m of messages) {
+    const card = document.createElement('article');
+    card.dataset.member = m.sender;
+    const top = text('div','','card-head'), stamp = text('time',new Date(m.time).toLocaleTimeString(lang,{hour:'2-digit',minute:'2-digit'}));
+    stamp.dateTime = m.time; stamp.title = new Date(m.time).toLocaleString(lang);
+    top.append(text('strong',members[m.sender] + ' → ' + members[m.receiver]),stamp);
+    const badges = text('div','','badges'), badge = text('span',tr(m.status),'badge');
+    badge.dataset.status = m.status;
+    badges.append(badge);
+    if (m.trace_id) badges.append(text('span',m.trace_id,'trace-tag'));
+    if (m.wire_id) badges.append(text('span','msg-'+m.wire_id,'wire'));
+    card.append(top,badges);
+    if (m.body_preview) card.append(text('p',m.body_preview));
+    card.append(text('small',tr('req')+' · '+tri(m.evidence.request_echo_seen)+'　'+tr('id')+' · '+tri(m.evidence.msg_id_echoed)));
+    list.prepend(card);
   }
-  el('viewer').onchange=() => {el('messages').replaceChildren();el('meta').textContent='';refresh();};
-  await refresh();setInterval(refresh,2500);
+  el('messages').replaceChildren(list);
+  el('count').textContent = lang === 'zh' ? messages.length+' 条消息' : messages.length+' '+(messages.length===1?'message':'messages');
+  el('connection').dataset.state = connection;
+  el('connection').textContent = tr(connection);
+  el('status').textContent = connection === 'offline' ? tr('offline') : latest && !messages.length ? tr('empty') : '';
+  const meta = latest?.dsh_bridge_meta || [];
+  el('meta').textContent = meta.map(row => JSON.stringify(row)).join('\n');
+  el('meta').parentElement.hidden = !meta.length;
 }
+function drawFilters() {
+  const view = el('viewer').value;
+  const keys = Object.keys(members);
+  el('viewer').replaceChildren(...keys.map(key => new Option(members[key],key)));
+  if (keys.includes(view)) el('viewer').value = view;
+  const options = traces.map(t => new Option(t,t));
+  el('trace').replaceChildren(new Option(tr('allTraces'),''),...options);
+  el('trace').value = trace;
+  const pairs = [['all',tr('all')],...keys.flatMap((a,i) => keys.slice(i+1).map(b => [a+':'+b,members[a]+' / '+members[b]]))];
+  el('pairs').replaceChildren(...pairs.map(([id,name]) => {
+    const button = text('button',name);
+    button.type = 'button'; button.dataset.pair = id; button.setAttribute('aria-pressed',String(pair===id));
+    return button;
+  }));
+}
+function labels() {
+  document.documentElement.lang = lang;
+  document.title = el('title').textContent = tr(demo?'demo':'title');
+  el('language').textContent = tr('language');
+  el('language').setAttribute('aria-label',tr('switchLang'));
+  el('view-label').textContent = tr('viewer'); el('trace-label').textContent = tr('trace');
+  el('pairs').setAttribute('aria-label',tr('pair')); el('messages').setAttribute('aria-label',tr('messages'));
+  el('meta-title').textContent = (members.dsh || 'DSH')+' '+tr('activity');
+}
+async function refresh() {
+  const id = ++serial;
+  try {
+    if (!Object.keys(members).length) {
+      const config = await get('/api/config');
+      if (id !== serial) return;
+      members = config.members; demo = config.demo; labels(); drawFilters();
+    }
+    const data = await get('/api/state?' + new URLSearchParams({viewer:el('viewer').value,pair,trace}));
+    if (id !== serial) return;
+    latest = data; connection = 'live';
+    if (trace && !data.traces.includes(trace)) { trace=''; await refresh(); return; }
+    const choices = Array.from(el('trace').options).slice(1).map(option => option.value);
+    traces = data.traces;
+    if (JSON.stringify(choices) !== JSON.stringify(traces)) drawFilters();
+  } catch {
+    if (id !== serial) return;
+    latest = null; connection = 'offline';
+  }
+  drawMessages();
+}
+function changed() {
+  latest = null; drawMessages(); refresh();
+}
+el('viewer').onchange = () => { trace=''; traces=[]; drawFilters(); changed(); };
+el('trace').onchange = () => { trace=el('trace').value; changed(); };
+el('pairs').onclick = event => {
+  const button = event.target.closest('button');
+  if (!button) return;
+  pair=button.dataset.pair;
+  for (const opt of el('pairs').children) opt.setAttribute('aria-pressed',String(opt===button));
+  changed();
+};
+el('language').onclick = () => { lang=lang==='en'?'zh':'en'; labels(); drawFilters(); drawMessages(); };
 window.addEventListener('message', event => {
-  if (window.parent === window || event.source !== window.parent || event.data?.type !== 'theme-change') return;
-  const colors = event.data.payload?.cssVariables || {};
+  if (window.parent===window || event.source!==window.parent || event.data?.type!=='theme-change') return;
+  const colors=event.data.payload?.cssVariables || {};
   for (const key of ['--background','--foreground']) {
-    if (typeof colors[key] === 'string' && CSS.supports('color',colors[key]))
-      document.documentElement.style.setProperty(key,colors[key]);
+    if (typeof colors[key]==='string' && CSS.supports('color',colors[key])) document.documentElement.style.setProperty(key,colors[key]);
   }
 });
-start().catch(error => el('status').textContent=error.message);
+labels(); drawFilters(); drawMessages(); refresh(); setInterval(refresh,2500);
 </script></body></html>

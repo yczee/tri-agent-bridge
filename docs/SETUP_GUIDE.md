@@ -17,7 +17,21 @@ node --version
 
 ---
 
-## 2. 运行安装脚本初始化本地目录与配置
+## 2. 初始化本地目录与配置
+
+### 方式 A：双击 `setup.cmd` 一键中文向导（推荐新手）
+
+解压或克隆仓库后，直接双击仓库根目录的 **`setup.cmd`** 即可启动交互式向导，无需手动打开 PowerShell 或背诵参数：
+- 自动检测系统 Python 3.10+（自动跳过 `.venv` 与 WindowsApps 假入口）、Node.js 18+ 以及本机已安装的客户端；
+- 检测到缺失的可选客户端（如暂未装 DSH）时，自动建议静音；
+- 询问状态目录、成员昵称与是否安装 Antigravity 面板（全部支持回车接受默认值）；
+- 自动调用底层 `scripts/install.ps1` 完成配置与插件包渲染，并在 `%USERPROFILE%\.tri-agent-bridge\prompts\` 下生成已填好本机真实路径的三份 `AGENTS.md` 提示词文件（`antigravity.md`、`codex.md`、`dsh.md`）；
+- 安装结束自动运行 `bridge/cli_manage.py doctor` 输出体检总览。
+
+`setup.cmd` / `scripts/setup.ps1` 也支持命令行参数进行非交互部署：
+`-NonInteractive`、`-StateDir`、`-DshBridgeDir`、`-AntigravityName`、`-CodexName`、`-DshName`、`-InstallAntigravityPlugin` / `-NoInstallAntigravityPlugin`、`-AutoMuteMissing`、`-DryRun`、`-Uninstall`、`-SkipDoctor`。
+
+### 方式 B：直接运行 `scripts/install.ps1`（命令行自动化）
 
 进入仓库根目录后，先执行演练模式查看将要写入的路径：
 
@@ -197,6 +211,17 @@ python -B -m bridge.send_to_dsh check --json
 - `check`：`--json` `--url` `--token` `--explain`
 - `send`：`--text` `--text-file` `--from` `--message-id` `--msg-id` `--trace-id` `--reply-to` `--audience` `--visited` `--attempt` `--hop` `--ttl` `--content-kind` `--no-response` `--is-forward` `--allow-loop` `--no-reserve` `--reserve-timeout` `--session-id` `--from-addr` `--target-addr` `--url` `--token` `--json` `--explain`
 - `answer`：`--msg-id` `--message-id` `--request-id` `--poll` `--wait` `--url` `--token` `--output` `--json`
+
+### `bridge/cli_manage.py`（一键总检、静音开关与提示词生成）
+- `doctor`：`--json`（在隔离快照上聚合运行三端体检与保留器检查，不改动原状态文件）
+- `policy`：`--json`（展示当前三端 `inbound` / `outbound` 静音策略）
+- `mute`：`--member` `--direction`（`both|inbound|outbound`）`--json`
+- `unmute`：`--member` `--direction`（`both|inbound|outbound`）`--json`
+- `prompts`：`--out-dir` `--repo-dir` `--python-exe` `--json`
+
+### 日常控制菜单与演示模式
+- 双击根目录 `manage.cmd`（或命令行运行 `scripts/manage.ps1 -Action doctor|mute|unmute|switch-codex|demo|prompts|setup [-Member <成员>] [-Direction both|inbound|outbound] [-NonInteractive] [-NoOpen]`）
+- 零配置只读面板演示：`node sidecar/main.mjs --demo [--no-open] [--port 0]`（浏览器打开输出的本机 URL，按回车即可关闭并自动清理临时数据）
 
 
 ## 卸载与验证范围

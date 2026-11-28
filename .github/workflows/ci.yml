@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Architecture boundary guard
+        shell: pwsh
+        run: python -B scripts/check_arch.py
+
+      - name: Sanitization guard
+        shell: pwsh
+        run: python -B scripts/check_sanitize.py
+
+      - name: Python unit & UX tests
+        shell: pwsh
+        run: python -B -m unittest discover -s tests -v
+
+      - name: Node Sidecar & headless browser UI tests
+        shell: pwsh
+        run: node --test tests/test_sidecar.mjs
+
+      - name: Installer dry run (Windows PowerShell 5.1)
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/install.ps1 -DryRun

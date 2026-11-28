@@ -1,8 +1,25 @@
 # tri-agent-bridge
 
+[![CI](https://github.com/yczee/tri-agent-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/yczee/tri-agent-bridge/actions/workflows/ci.yml)
+![Platform: Windows](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D4)
+![Python: 3.10+](https://img.shields.io/badge/python-3.10%2B%20stdlib-3776AB)
+![Node: 18+](https://img.shields.io/badge/node-18%2B%20ESM-339933)
+![Dependencies: Zero](https://img.shields.io/badge/dependencies-zero-brightgreen)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 > A Windows-first local live-session bridge and read-only UI Sidecar connecting **Antigravity**, **Codex Desktop**, and **DeepSeek Harness (DSH)**.
 
-[中文说明 (Full Chinese README)](README.md) · [Setup Guide](docs/SETUP_GUIDE.md) · [Protocol Spec](docs/PROTOCOL.md) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [Architecture](ARCHITECTURE.md)
+[中文说明 (Full Chinese README)](README.md) · [Setup Guide](docs/SETUP_GUIDE.md) · [Protocol Spec](docs/PROTOCOL.md) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [Architecture](ARCHITECTURE.md) · [Changelog](CHANGELOG.md)
+
+---
+
+## Live Panel Preview (5-Second Zero-Setup Demo)
+
+Try the read-only Sidecar UI instantly without configuring any desktop client by running `node sidecar/main.mjs --demo` (or double-clicking `manage.cmd` → Demo). It serves synthetic sanitized messages with **light/dark theme sync**, **ZH/EN toggle**, **`trace_id` filtering**, **6 status badges**, and **per-viewer `audience` redaction**:
+
+| Light Theme | Dark Theme |
+| :---: | :---: |
+| ![Sidecar Panel Light](docs/assets/panel-light.png) | ![Sidecar Panel Dark](docs/assets/panel-dark.png) |
 
 ---
 
@@ -26,27 +43,20 @@
 
 ## Quick Start (Windows)
 
-Download the ZIP from the repository’s **Code** menu, extract it and open PowerShell in the folder containing `scripts`. Alternatively, copy the clone URL from that menu and run the first three lines below. Keep this checkout in place after installing the panel.
-
-```powershell
-# 1. Clone
-$repoUrl = Read-Host 'Paste the clone URL'
-git clone $repoUrl tri-agent-bridge
-Set-Location -LiteralPath .\tri-agent-bridge
-
-# 2. Preview setup (dry run)
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install.ps1 -DryRun
-
-# 3. Initialize config, state dir, and optionally install the Antigravity Sidecar manifest
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install.ps1 -InstallAntigravityPlugin
-
-# 4. Enable Tri-agent messages in Antigravity. Import the generated dsh-tri-bridge
-# directory in DSH and open a main chat. Open Codex Desktop and send one human message.
-# 5. Run health checks (always use system python.exe -B, not a venv launcher)
-python -B bridge/send_from_antigravity.py check
-python -B bridge/send_to_antigravity.py check
-python -B bridge/send_to_dsh.py check
-```
+1. Download the ZIP via **Code → Download ZIP** (or **Releases**) and extract it to a permanent folder—or clone via Git:
+   ```powershell
+   git clone https://github.com/yczee/tri-agent-bridge.git
+   Set-Location -LiteralPath .\tri-agent-bridge
+   ```
+2. **Double-click `setup.cmd`** and press Enter through the interactive wizard. It automatically detects system Python 3.10+ (skipping `.venv`), Node.js 18+, and installed clients, offers to auto-mute absent optional clients, installs the Antigravity panel manifest, stages the DSH bundle, generates ready-to-paste `AGENTS.md` prompt snippets with your real paths under `%USERPROFILE%\.tri-agent-bridge\prompts\`, and runs a unified `doctor` check.
+3. **Daily control (`manage.cmd` / `bridge/cli_manage.py`)**: double-click `manage.cmd` for one-click health check (`doctor`), safe mute/unmute toggle, Codex clipboard window pin, or the 5-second browser `--demo`:
+   ```powershell
+   python -B bridge/cli_manage.py doctor
+   python -B bridge/cli_manage.py mute --member dsh
+   python -B bridge/cli_manage.py unmute --member dsh
+   node sidecar/main.mjs --demo
+   ```
+4. Enable **Tri-agent messages** in Antigravity Customizations, import the staged `dsh-tri-bridge` directory in DSH (if used), and send one human message in your target Codex Desktop thread.
 
 ## Example Commands
 

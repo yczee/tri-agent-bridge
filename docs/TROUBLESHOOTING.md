@@ -1,6 +1,12 @@
 # 故障排查与避坑手册（Troubleshooting）
 
-遇到报错先看命令行 `--json` 输出的 `exit_code`、`status`、`reason` 与 `--explain` 诊断信息，再对照本表定位。
+遇到问题优先双击根目录 **`manage.cmd` → `[1]` 三端一键体检**，或在终端执行：
+
+```powershell
+python -B bridge/cli_manage.py doctor --json
+```
+
+再对照报错的 `exit_code`、`status`、`reason` 与 `--explain` 诊断信息查下表定位。
 
 ---
 

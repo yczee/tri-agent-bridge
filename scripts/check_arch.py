@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parents[1]
 LEVELS = {
     "__init__": 0, "config": 0, "wire_reserve": 1, "event_spool": 2,
     "antigravity_target": 3, "codex_target": 3, "dsh_client": 3,
-    "send_to_antigravity": 4, "send_from_antigravity": 4, "send_to_dsh": 4,
+    "send_to_antigravity": 4, "send_from_antigravity": 4, "send_to_dsh": 4, "cli_manage": 4,
 }
 
 def name(node):

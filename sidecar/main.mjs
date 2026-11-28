@@ -15,29 +15,48 @@ import {
   writeFileSync,
   truncateSync,
 } from 'node:fs';
-import { homedir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
+import { execFile } from 'node:child_process';
+import { createInterface } from 'node:readline';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const env = process.env;
 const expand = (p) => resolve(String(p).replace(/^~(?=[/\\\\]|$)/, () => homedir()));
+const demo = process.argv.includes('--demo');
+const portIndex = process.argv.indexOf('--port');
+let demoPort = 0;
+if (portIndex >= 0) {
+  const raw = process.argv[portIndex + 1] || '';
+  if (!demo || !/^\d{1,5}$/.test(raw) || Number(raw) > 65535) throw Error('Use --demo --port 0..65535.');
+  demoPort = Number(raw);
+}
+const demoDir = demo ? mkdtempSync(join(tmpdir(), 'tri-bridge-demo-')) : null;
+let demoCleaned = false;
+function cleanDemo() {
+  if (!demoDir || demoCleaned) return;
+  rmSync(demoDir, {recursive:true, force:true, maxRetries:3});
+  demoCleaned = true;
+}
+if (demo) process.once('exit', cleanDemo);
 const configIndex = process.argv.indexOf('--config');
 const manifestConfig = configIndex < 0 ? undefined : process.argv[configIndex+1];
-if (configIndex >= 0 && !manifestConfig) throw Error('--config needs a configuration file path');
+if (!demo && configIndex >= 0 && !manifestConfig) throw Error('--config needs a configuration file path');
 const configFile = expand(env.TRI_BRIDGE_CONFIG || manifestConfig || '~/.tri-agent-bridge/tri-bridge.json');
-const config = existsSync(configFile) || env.TRI_BRIDGE_CONFIG || manifestConfig
+const config = !demo && (existsSync(configFile) || env.TRI_BRIDGE_CONFIG || manifestConfig)
   ? JSON.parse(readFileSync(configFile, 'utf8').replace(/^\uFEFF/, '')) : {};
 const members = {antigravity: 'Antigravity', codex: 'Codex', dsh: 'DSH'};
 for (const key of Object.keys(members)) members[key] = config.members?.[key] || members[key];
-const STATE_DIR = expand(env.TRI_BRIDGE_STATE_DIR || config.state_dir || '~/.tri-agent-bridge/state');
+const STATE_DIR = demo ? join(demoDir, 'state') : expand(env.TRI_BRIDGE_STATE_DIR || config.state_dir || '~/.tri-agent-bridge/state');
 const SPOOL_DIR = join(STATE_DIR, 'spool');
 const SPOOL_DONE_DIR = join(STATE_DIR, 'spool_done');
 const EVENTS_FILE = join(STATE_DIR, 'events.jsonl');
 const POLICY_FILE = join(STATE_DIR, 'routing_policy.json');
 const RESERVE_FILE = join(STATE_DIR, 'wire_reserve.json');
 const SELF_NAME_FILE = join(STATE_DIR, 'self_name.txt');
-const LEGACY_DSH_LOG = join(expand(env.TRI_BRIDGE_DSH_DIR || config.dsh_bridge_dir || '~/.tri-agent-bridge/dsh'), 'bridge.log.jsonl');
+const LEGACY_DSH_LOG = join(demo ? demoDir : expand(env.TRI_BRIDGE_DSH_DIR || config.dsh_bridge_dir || '~/.tri-agent-bridge/dsh'), 'bridge.log.jsonl');
 
 
 const EVENT_ID_RE = /^evt-[A-Za-z0-9_-]{6,80}$/;
@@ -361,9 +380,36 @@ function getTraces(viewer = '') {
   return [...set];
 }
 
+function seedDemo() {
+  mkdirSync(SPOOL_DIR, {recursive:true});
+  const all = Object.keys(members);
+  const examples = [
+    ['antigravity','codex','release-review','accepted','请核对发布说明中的安装步骤。',null,null,all],
+    ['codex','antigravity','release-review','answered','已在新目录中验证，安装步骤可复现。',true,true,all],
+    ['antigravity','dsh','sample-check','landed','请复核示例表格的合计值。',true,null,all],
+    ['dsh','codex','sample-check','failed','测试会话已关闭，等待重新选择目标。',false,false,['dsh','codex']],
+    ['codex','dsh','sample-check','muted',null,null,null,['codex','dsh']],
+    ['dsh','antigravity','release-review','rejected','重复的复核请求已拦截。',true,false,all]
+  ];
+  const start = Date.now() - examples.length * 60000;
+  examples.forEach(([sender,receiver,trace_id,status,body_preview,request_echo_seen,msg_id_echoed,audience],i) => {
+    const event_id = 'evt-demo-000' + i;
+    const record = {event_id, message_id:'mid-demo-' + i, wire_id:(0xd010+i).toString(16),
+      time:new Date(start+i*60000).toISOString(),sender,receiver,trace_id,status,body_preview,audience,
+      evidence:{request_echo_seen,msg_id_echoed}};
+    writeFileSync(join(SPOOL_DIR,event_id+'.json'),JSON.stringify(record),'utf8');
+  });
+  const meta = ['answered','failed'].map((reason,i) => JSON.stringify({time:new Date(start+i*60000).toISOString(),
+    requestId:'demo-check-'+(i+1),ok:i===0,chars:32+i,reason,request_echo_seen:i===0,msg_id_echoed:i===0}));
+  writeFileSync(LEGACY_DSH_LOG,meta.join('\n')+'\n','utf8');
+}
+if (demo) seedDemo();
 // 启动时先加载并归并一次
 loadExistingEvents();
 const bootStats = await compactSpool();
+// Serve the fixed demo from memory. Even forcibly closing its terminal leaves no sample files.
+const demoMetadata = demo ? readLegacyDshMetadata() : null;
+if (demo) cleanDemo();
 
 // 支持 --once 模式供验收脚本测试离线归并与重启幂等
 if (process.argv.includes('--once')) {
@@ -380,19 +426,19 @@ if (process.argv.includes('--once')) {
 
 
 async function state(params = {}) {
-  await compactSpool();
-  const requested = params.viewer || getSelfName();
+  if (!demo) await compactSpool();
+  const requested = params.viewer || (demo ? 'antigravity' : getSelfName());
   const viewer = Object.hasOwn(members, requested) ? requested : Object.keys(members).find(k => members[k] === requested);
   if (!viewer) throw new Error('Unknown viewer');
   const messages = buildMessagesView({viewer, pair: params.pair, trace: params.trace});
-  const policy = readJsonSafe(POLICY_FILE, {});
+  const policy = demo ? {strict_wire_reserve:true} : readJsonSafe(POLICY_FILE, {});
   return {ok:true, self_name:viewer, strict_wire_reserve:policy.strict_wire_reserve === true,
     messages, traces:getTraces(viewer), total_events:messages.reduce((n,m) => n + m.event_count, 0),
-    dsh_bridge_meta:viewer === 'dsh' ? readLegacyDshMetadata(25) : [], updated_at:new Date().toISOString()};
+    dsh_bridge_meta:viewer === 'dsh' ? (demoMetadata ?? readLegacyDshMetadata(25)) : [], updated_at:new Date().toISOString()};
 }
-const api = {'/api/config': () => ({members}), '/api/state': state};
-const embedded = Boolean(env.ANTIGRAVITY_SIDECAR_WEB_PORT) && !process.argv.includes('--serve');
-const port = Number(embedded ? env.ANTIGRAVITY_SIDECAR_WEB_PORT : env.TRI_BRIDGE_BOARD_PORT || 0);
+const api = {'/api/config': () => ({members, demo}), '/api/state': state};
+const embedded = !demo && Boolean(env.ANTIGRAVITY_SIDECAR_WEB_PORT) && !process.argv.includes('--serve');
+const port = demo ? demoPort : Number(embedded ? env.ANTIGRAVITY_SIDECAR_WEB_PORT : env.TRI_BRIDGE_BOARD_PORT || 0);
 const uiToken = embedded ? env.ANTIGRAVITY_SIDECAR_UI_TOKEN : '';
 if (embedded && !uiToken) throw Error('Open the panel from an authenticated Antigravity host. For a local preview use --serve.');
 const css = readFileSync(join(__dirname,'styles.css'),'utf8');
@@ -425,5 +471,23 @@ const server = createServer(async (req,res) => {
     } else res.writeHead(404).end();
   } catch {res.writeHead(400).end();}
 });
-server.listen(port,'127.0.0.1', () => console.log(JSON.stringify({port:server.address().port})));
-setInterval(() => compactSpool().catch(error => console.error(error.message)),1500).unref();
+server.listen(port,'127.0.0.1', () => {
+  const actual = server.address().port;
+  if (!demo) { console.log(JSON.stringify({port:actual})); return; }
+  const url = 'http://127.0.0.1:' + actual + '/';
+  console.log('Demo  ' + url);
+  console.log('按 Enter 关闭演示 · Press Enter to close.');
+  const input = createInterface({input:process.stdin, terminal:false});
+  input.on('line', line => {
+    if (line.trim() && line.trim().toLowerCase() !== 'q') return;
+    input.close();
+    server.close();
+    server.closeAllConnections?.();
+  });
+  if (process.platform === 'win32' && !process.argv.includes('--no-open')) {
+    execFile('rundll32.exe',['url.dll,FileProtocolHandler',url],{windowsHide:true}, error => {
+      if (error) console.error('Open the URL above in your browser.');
+    });
+  }
+});
+if (!demo) setInterval(() => compactSpool().catch(error => console.error(error.message)),1500).unref();

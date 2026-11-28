@@ -179,9 +179,13 @@ class FirstUseTests(unittest.TestCase):
     def test_documented_options_and_local_links(self):
         import re
         guide = (ROOT / "docs/SETUP_GUIDE.md").read_text(encoding="utf8")
-        sections = re.split(r"^### `bridge/(send_\w+)\.py`[^\n]*$", guide, flags=re.M)
-        self.assertEqual(set(sections[1::2]), {"send_from_antigravity","send_to_antigravity","send_to_dsh"})
-        for module, section in zip(sections[1::2], sections[2::2]):
+        sections = re.findall(
+            r"^### `bridge/((?:send_\w+|cli_manage))\.py`[^\n]*\n(.*?)(?=^#{2,3} |\Z)",
+            guide,
+            flags=re.M | re.S,
+        )
+        self.assertEqual({m for m, _ in sections}, {"send_from_antigravity","send_to_antigravity","send_to_dsh","cli_manage"})
+        for module, section in sections:
             expected = dict(re.findall(r"^- `([a-z-]+)`：([^\n]+)", section, re.M))
             help_text = self.cli(module, "--help")
             self.assertEqual(set(expected), set(re.search(r"\{([a-z,-]+)\}", help_text).group(1).split(",")))

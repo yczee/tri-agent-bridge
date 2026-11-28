@@ -1,8 +1,25 @@
 # tri-agent-bridge
 
+[![CI](https://github.com/yczee/tri-agent-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/yczee/tri-agent-bridge/actions/workflows/ci.yml)
+![Platform: Windows](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D4)
+![Python: 3.10+](https://img.shields.io/badge/python-3.10%2B%20stdlib-3776AB)
+![Node: 18+](https://img.shields.io/badge/node-18%2B%20ESM-339933)
+![Dependencies: Zero](https://img.shields.io/badge/dependencies-zero-brightgreen)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 > 面向 **Windows 本地桌面端** 的三方 AI Agent 当前会话双向互通总线与只读观察面板：打通 **Antigravity**、**Codex Desktop** 与 **DeepSeek Harness（DSH）** 正在打开的活跃对话窗口。
 
-[English README](README.en.md) · [详细安装配置指南](docs/SETUP_GUIDE.md) · [通信协议与架构规范](docs/PROTOCOL.md) · [故障排查与避坑手册](docs/TROUBLESHOOTING.md) · [项目分层架构](ARCHITECTURE.md)
+[English README](README.en.md) · [详细安装配置指南](docs/SETUP_GUIDE.md) · [通信协议与架构规范](docs/PROTOCOL.md) · [故障排查与避坑手册](docs/TROUBLESHOOTING.md) · [项目分层架构](ARCHITECTURE.md) · [更新日志](CHANGELOG.md)
+
+---
+
+## 只读面板效果预览（零配置 5 秒体验）
+
+不用配齐三端客户端也能马上体验面板交互：在仓库目录执行 `node sidecar/main.mjs --demo`（或双击 `manage.cmd` 选演示模式），自动用脱敏模拟数据在浏览器打开只读面板，支持 **浅色/深色主题同步**、**中英文一键切换**、**`trace_id` 任务筛选**、**6 种状态徽章**与**按成员视角整条静音裁剪**：
+
+| 浅色主题（Light） | 深色主题（Dark） |
+| :---: | :---: |
+| ![Sidecar Panel Light](docs/assets/panel-light.png) | ![Sidecar Panel Dark](docs/assets/panel-dark.png) |
 
 ---
 
@@ -78,64 +95,47 @@ flowchart LR
 
 ---
 
-## 首次安装与检查
+## 首次安装与检查（双击即用）
 
-完整分步说明（含 DSH 插件安装与三端 `AGENTS.md` 提示词模板）请见 **[详细安装配置指南](docs/SETUP_GUIDE.md)**。
+完整分步说明（含命令行自动化参数、DSH 插件安装与三端 `AGENTS.md` 提示词模板）请见 **[详细安装配置指南](docs/SETUP_GUIDE.md)**。
 
 ### 第 1 步：下载并进入仓库目录
 
-用仓库页面的 **Code → Download ZIP** 下载、解压，再在包含 `scripts` 的目录打开 PowerShell。使用 Git 时，从同一个 **Code** 菜单复制克隆地址，运行以下命令。
+- **不懂 Git 的最快方式**：点本页顶部 **Code → Download ZIP**（或前往 **Releases**）下载并解压到固定文件夹（保留该目录，切勿安装后删除）。
+- **使用 Git 克隆**：
 
 ```powershell
-$repoUrl = Read-Host '粘贴仓库克隆地址'
-git clone $repoUrl tri-agent-bridge
+git clone https://github.com/yczee/tri-agent-bridge.git
 Set-Location -LiteralPath .\tri-agent-bridge
 ```
 
-### 第 2 步：运行安装脚本初始化配置
+### 第 2 步：双击 `setup.cmd` 一键安装向导（推荐）
 
-先用 `-DryRun` 预览将要创建和渲染的文件（不会改动本机任何文件）：
+直接双击仓库根目录的 **`setup.cmd`**，按清爽中文终端向导一路回车即可自动完成：
+1. 自动探测系统 Python 3.10+（自动避开 `.venv` 与 WindowsApps 假入口）、Node.js 18+ 及本机实际已装客户端；
+2. 未探测到的可选客户端（例如暂未装 DSH）自动建议静音，无需手改 JSON；
+3. 自动初始化状态目录、配置 `tri-bridge.json`、生成带 32 字节随机令牌的 `bridge.config.json` 与组装好的 DSH 插件包 `<DshBridgeDir>\dsh-tri-bridge\`；
+4. 安装 Antigravity 只读面板清单到 `%USERPROFILE%\.gemini\config\plugins\tri-chat-panel\`（带 SHA256 防误覆盖保护）；
+5. **自动在 `%USERPROFILE%\.tri-agent-bridge\prompts\` 生成三份已填好你本机真实路径与昵称的提示词文件**（`antigravity.md` / `codex.md` / `dsh.md`），直接复制进各自 `AGENTS.md` 即可；
+6. 安装结束自动跑一次三端聚合体检。
 
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install.ps1 -DryRun
-```
+> 偏好命令行脚本自动化时，也可直接运行 `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install.ps1 -InstallAntigravityPlugin`（或加 `-DryRun` 先演练）。
 
-确认无误后正式初始化（可按需自定义三个成员的显示名称）：
+### 第 3 步：在客户端里点一下启用（最后一步）
 
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install.ps1 `
-  -AntigravityName "Antigravity" `
-  -CodexName "Codex" `
-  -DshName "DSH" `
-  -InstallAntigravityPlugin
-```
-
-重复运行会刷新生成的 DSH 插件包，并保留已有令牌与静音设置。请在仓库源文件中维护插件改动。安装脚本执行以下工作：
-1. 创建状态目录（默认 `%USERPROFILE%\.tri-agent-bridge\state`）与配置文件 `%USERPROFILE%\.tri-agent-bridge\tri-bridge.json`；
-2. 生成默认双向静音策略文件 `routing_policy.json` 与带随机 32 字节安全令牌（`token`）的 `<DshBridgeDir>\bridge.config.json`；
-3. 将完整的 DSH 插件包与渲染好的 `cordis.patch.yml` 组装输出到 `<DshBridgeDir>\dsh-tri-bridge\`（不污染仓库目录）；
-4. 若指定了 `-InstallAntigravityPlugin`，自动把最小只读插件清单安装到 `%USERPROFILE%\.gemini\config\plugins\tri-chat-panel\`，并记录 SHA256 清单以便安全升级或卸载。
-
-### 第 3 步：启用客户端插件
-
-- **Antigravity**：打开 Antigravity → **Customizations / Plugins** 页面，启用 `tri-chat-panel`（三方会话面板）。启用后右侧辅助栏即可看到实时消息面板。
-- **DeepSeek Harness（DSH）**：按 [详细安装配置指南](docs/SETUP_GUIDE.md#dsh-setup) 导入并启用安装脚本生成的本地插件包 `<DshBridgeDir>\dsh-tri-bridge\`，启动后会自动写出 `bridge.url`，CLI 会自动读取同目录下的 `bridge.config.json` 令牌。
+- **Antigravity**：打开 Antigravity → **Customizations / Plugins** 页面，启用 **Tri-agent messages · 三端会话** 开关，右侧辅助栏即可看到实时消息面板。
+- **DeepSeek Harness（DSH）**：按 [详细安装配置指南](docs/SETUP_GUIDE.md#dsh-setup) 导入并启用安装向导生成的 `<DshBridgeDir>\dsh-tri-bridge\` 本地插件包（向导会自动提示路径并支持复制到剪贴板）。
 - **Codex Desktop**：无需安装插件，保持 Codex Desktop 运行并在目标聊天窗口里发过至少一条消息即可。
 
-### 第 4 步：执行健康检查
+### 第 4 步：日常管理与一键总检（双击 `manage.cmd`）
 
-```powershell
-# 检查从 Antigravity 出站到 Codex 与 DSH 的状态
-python -B bridge/send_from_antigravity.py check
-
-# 检查入站到 Antigravity 的状态与自动追窗依据
-python -B bridge/send_to_antigravity.py check
-python -B bridge/send_to_antigravity.py target --show --explain
-
-# 检查 Codex -> DSH 包装入口与全局保留器状态
-python -B bridge/send_to_dsh.py check
-python -B bridge/wire_reserve.py status --json
-```
+日常无需背命令，直接双击仓库根目录的 **`manage.cmd`** 即可打开中文控制菜单：
+- `[1]` 三端一键聚合体检（等同 `python -B bridge/cli_manage.py doctor`）
+- `[2]` 一键静音 / 解除静音某方（安全原子写回 `routing_policy.json`，告别手改 JSON）
+- `[3]` 一键切换 Codex 目标窗口（读取剪贴板 `Ctrl+Alt+L` 聊天链接）
+- `[4]` 5 秒启动本地只读面板演示模式（`node sidecar/main.mjs --demo`）
+- `[5]` 打开已生成的三端 `AGENTS.md` 提示词目录
+- `[6]` 重新运行安装/修改昵称向导
 
 ---
 
@@ -174,24 +174,17 @@ python -B bridge/send_to_dsh.py send --text "请确认收到" --json
 
 ### 3. 双人静音隔离（让第三方彻底静默）
 
-当你只想让其中两个 Agent 协作、不想打扰第三个时，编辑安装脚本打印的 `Routing policy` 文件（默认 `%USERPROFILE%\.tri-agent-bridge\state\routing_policy.json`），将第三方对应的 `inbound` 与 `outbound` 中的 `"muted"` 设为 `true`：
+当你只想让其中两个 Agent 协作、不想打扰第三个时，推荐直接用 **`manage.cmd` → 选项 2** 或命令行一键安全切换（自动加锁原子写回 `routing_policy.json`，不怕手改写坏 JSON）：
 
-```json
-{
-  "version": 1,
-  "strict_wire_reserve": true,
-  "default_auto_forward": false,
-  "outbound": {
-    "antigravity": { "muted": false },
-    "codex": { "muted": false },
-    "dsh": { "muted": true }
-  },
-  "inbound": {
-    "antigravity": { "muted": false },
-    "codex": { "muted": false },
-    "dsh": { "muted": true }
-  }
-}
+```powershell
+# 一键静音 DSH（双方向）
+python -B bridge/cli_manage.py mute --member dsh
+
+# 查看当前三端静音策略
+python -B bridge/cli_manage.py policy
+
+# 需要恢复时一键解除静音
+python -B bridge/cli_manage.py unmute --member dsh
 ```
 
 健康检查会跳过已静音的线路。实际发送命中静音时：

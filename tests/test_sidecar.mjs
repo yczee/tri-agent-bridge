@@ -4,7 +4,7 @@ import {randomBytes} from 'node:crypto';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {spawn, spawnSync} from 'node:child_process';
-import {mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync} from 'node:fs';
+import {mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, rmSync, existsSync} from 'node:fs';
 import {once} from 'node:events';
 import {createInterface} from 'node:readline';
 import {join, dirname} from 'node:path';
@@ -92,6 +92,8 @@ test('installed panel protocol and standalone browser views', {skip: !executable
   assert.equal((await fetch(embedded+'/_sidecar/send-message',{method:'POST',headers})).status,405);
   for (const location of [standalone,embedded+'/?token='+token]) {
     await browser.call('Page.navigate',{url:location});
+    await browser.until("document.querySelector('#connection')?.dataset.state === 'live'");
+    await browser.evaluate("if (document.documentElement.lang !== 'en') document.querySelector('#language').click()");
     await browser.until("document.querySelector('#status')?.textContent === 'No messages in this view.' && document.querySelectorAll('#pairs button').length===4");
     assert.equal(await browser.evaluate("document.querySelector('#viewer option[value=dsh]').textContent"),'Harness');
   }
@@ -117,3 +119,74 @@ test('installed panel protocol and standalone browser views', {skip: !executable
   assert.equal(await browser.evaluate(frameColor("color")), 'rgb(254, 220, 186)');
   assert.deepEqual(browser.issues,[]);
 });
+
+async function startDemo(t) {
+  const f=fixture(t);
+  const temp=join(f.home,'demo temp');
+  mkdirSync(temp);
+  f.env.TMP=f.env.TEMP=f.env.TMPDIR=temp;
+  f.env.TRI_BRIDGE_CONFIG=join(f.home,'missing-live-config');
+  f.env.ANTIGRAVITY_SIDECAR_WEB_PORT='invalid-host-port';
+  const child=spawn(process.execPath,[script,'--demo','--no-open','--port','0'],{env:f.env,windowsHide:true,stdio:['ignore','pipe','pipe']});
+  t.after(async()=>{
+    if(child.exitCode===null && child.signalCode===null){
+      const done=once(child,'close');child.kill();await done;
+    }
+  });
+  const reader=createInterface({input:child.stdout});
+  const [line]=await Promise.race([once(reader,'line'),once(child,'exit').then(([code])=>{throw Error('Demo exited: '+code);})]);
+  reader.close();
+  const url=line.match(/http:\/\/127\.0\.0\.1:\d+\//)?.[0];
+  assert.ok(url,line);
+  assert.deepEqual(readdirSync(temp),[]);
+  assert.deepEqual(readdirSync(f.state),['spool']);
+  assert.deepEqual(readdirSync(f.dsh),[]);
+  return {url,home:f.home};
+}
+
+test('demo preview ignores live settings, enforces read-only views and leaves no sample data on disk',async t=>{
+  const {url}=await startDemo(t);
+  const read=async query=>(await fetch(url+'api/state?'+query)).json();
+  assert.equal((await (await fetch(url+'api/config')).json()).demo,true);
+  const main=await read('viewer=antigravity'), dsh=await read('viewer=dsh');
+  assert.equal(main.messages.length,4);
+  assert.equal(dsh.messages.length,6);
+  assert.equal(dsh.traces.length,2);
+  assert.deepEqual(new Set(dsh.messages.map(row=>row.status)),new Set(['answered','accepted','landed','muted','failed','rejected']));
+  assert.deepEqual(new Set(dsh.messages.map(row=>row.evidence.msg_id_echoed)),new Set([true,false,null]));
+  assert.equal(dsh.dsh_bridge_meta.length,2);
+  assert.equal(main.dsh_bridge_meta.length,0);
+  assert.ok(main.messages.every(row=>row.status!=='failed' && row.status!=='muted'));
+  const scoped=await read('viewer=dsh&trace=sample-check&pair=codex:dsh');
+  assert.equal(scoped.messages.length,2);
+  assert.equal(scoped.traces.length,2);
+  assert.equal((await fetch(url+'api/state',{method:'POST'})).status,405);
+});
+
+test('browser preserves trace, member and pair across language changes and paints distinct status badges',
+  {skip:!executable || typeof WebSocket!=='function',timeout:60000},async t=>{
+    const cleanups=[], scope={after:fn=>cleanups.push(fn)};
+    t.after(async()=>{for(const fn of cleanups.reverse())await fn();});
+    const {url,home}=await startDemo(scope);
+    const browser=await openBrowser(scope,join(home,'preview browser'));
+    await browser.call('Page.navigate',{url});
+    await browser.until("document.querySelector('#connection')?.dataset.state==='live'");
+    const choose=async(id,value)=>browser.evaluate("(()=>{const e=document.getElementById("+JSON.stringify(id)+");e.value="+JSON.stringify(value)+";e.dispatchEvent(new Event('change'));})()");
+    await choose('viewer','dsh');
+    await browser.until("document.querySelectorAll('article .badge').length===6");
+    assert.equal(await browser.evaluate("new Set([...document.querySelectorAll('article .badge')].map(el=>getComputedStyle(el).backgroundColor)).size"),6);
+    await browser.evaluate("document.querySelector('button[data-pair=\"codex:dsh\"]').click()");
+    await browser.until("document.querySelectorAll('article').length===2");
+    await choose('trace','sample-check');
+    await browser.until("document.querySelectorAll('article .trace-tag').length===2");
+    if(await browser.evaluate("document.documentElement.lang")!=='zh')await browser.evaluate("document.querySelector('#language').click()");
+    assert.equal(await browser.evaluate("document.querySelector('#count').textContent"),'2 条消息');
+    await browser.evaluate("document.querySelector('#language').click()");
+    assert.equal(await browser.evaluate("document.querySelector('#count').textContent"),'2 messages');
+    assert.deepEqual(await browser.evaluate("[document.querySelector('#viewer').value,document.querySelector('#trace').value,document.querySelector('[aria-pressed=true]').dataset.pair]"),['dsh','sample-check','codex:dsh']);
+    assert.equal(await browser.evaluate("[...document.querySelectorAll('article .trace-tag')].every(el=>el.textContent==='sample-check')"),true);
+    await choose('viewer','antigravity');
+    await browser.until("document.querySelector('#status').textContent==='No messages in this view.'");
+    assert.equal(await browser.evaluate("document.querySelector('details').hidden"),true);
+    assert.deepEqual(browser.issues,[]);
+  });
