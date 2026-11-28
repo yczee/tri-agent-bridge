@@ -116,7 +116,10 @@ def summaries(path, sleep_fn):
                 return catalog, archived
         except sqlite3.Error as exc:
             code = getattr(exc, "sqlite_errorcode", 0) or 0
-            if (code & 255) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED) and attempt < 3:
+            busy = (code & 255) in (getattr(sqlite3, "SQLITE_BUSY", 5), getattr(sqlite3, "SQLITE_LOCKED", 6))
+            if not code and isinstance(exc, sqlite3.OperationalError):
+                busy = any(word in str(exc).lower() for word in ("locked", "busy"))
+            if busy and attempt < 3:
                 sleep_fn(.1)
                 continue
             raise Unresolved("summaries_db_unreadable") from exc

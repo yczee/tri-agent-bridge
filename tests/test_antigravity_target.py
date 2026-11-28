@@ -424,7 +424,7 @@ class Tests(unittest.TestCase):
             calls.append(1)
             if len(calls) < 4:
                 exc = sqlite3.OperationalError("locked")
-                exc.sqlite_errorcode = sqlite3.SQLITE_LOCKED
+                exc.sqlite_errorcode = getattr(sqlite3, "SQLITE_LOCKED", 6)
                 raise exc
             return connect(*args, **kwargs)
         with patch.object(t.sqlite3,"connect",side_effect=locked):
